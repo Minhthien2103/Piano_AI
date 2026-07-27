@@ -8,6 +8,7 @@ langchain==0.2.6      # LLM orchestration
 langchain-community==0.2.6
 sentence-transformers==3.0.1 # Local embeddings
 
+
 # Phase 3: Audio (Future)
 librosa==0.10.2
 numpy<2.0.0
