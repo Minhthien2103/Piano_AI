@@ -2,6 +2,7 @@ import streamlit as st
 import tempfile
 import os
 import sys
+import streamlit.components.v1 as components
 
 # Add project root to Python path
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
@@ -9,7 +10,77 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')
 from src.parser.mxml_parser import MusicXMLParser
 from src.rag.embeddings import DocumentEmbedder
 from src.rag.chatbot import MusicTutorChatbot
-from src.omr.omr_runner import OMRProcessor
+from src.omr.audiveris_runner import AudiverisRunner
+from src.analyzer.difficulty_scorer import DifficultyScorer
+from src.analyzer.practice_advisor import PracticeAdvisor
+from src.ui.piano_roll_renderer import render_piano_roll
+
+def display_score_analysis(file_path: str):
+    """Compute difficulty scores, practice plan, and hardest measures. Store in session state."""
+    scorer = DifficultyScorer()
+    advisor = PracticeAdvisor()
+    
+    metrics = scorer.analyze(file_path)
+    hardest = advisor.get_hardest_measures(file_path)
+    plan = advisor.generate_practice_plan(file_path, metrics)
+    
+    st.session_state.score_metrics = metrics
+    st.session_state.score_hardest = hardest
+    st.session_state.score_plan = plan
+    st.session_state.score_file_path = file_path  # Kept for Phase 3 cross-phase comparison
+
+def render_score_analysis():
+    """Render the score analysis UI from session state (no file access needed)."""
+    if "score_metrics" not in st.session_state:
+        return
+    
+    metrics = st.session_state.score_metrics
+    overall = metrics["overall"]
+    
+    # Color badge based on difficulty
+    if overall <= 3:
+        badge_color = "🟢"
+        level = "Easy"
+    elif overall <= 6:
+        badge_color = "🟡"
+        level = "Intermediate"
+    else:
+        badge_color = "🔴"
+        level = "Advanced"
+    
+    # Score Summary Card
+    st.markdown("### 📊 Score Analysis")
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Difficulty", f"{overall}/10", level)
+    col2.metric("Key", metrics["key"])
+    col3.metric("Time", metrics["time_signature"])
+    col4.metric("Measures", metrics["total_measures"])
+    
+    # Difficulty Breakdown
+    with st.expander(f"{badge_color} Difficulty Breakdown", expanded=False):
+        breakdown_labels = {
+            "key_complexity": "🎵 Key Complexity",
+            "rhythmic_complexity": "🥁 Rhythmic Complexity",
+            "chord_density": "🎹 Chord Density",
+            "hand_span": "🖐️ Hand Span",
+            "note_density": "📝 Note Density",
+            "range": "📏 Pitch Range",
+        }
+        for key, label in breakdown_labels.items():
+            val = metrics.get(key, 0)
+            st.progress(val / 10, text=f"{label}: {val}/10")
+    
+    # Practice Plan
+    with st.expander("📅 Practice Plan", expanded=False):
+        st.markdown(st.session_state.get("score_plan", "No plan available."))
+    
+    # Hardest Measures
+    with st.expander("🔥 Hardest Measures", expanded=False):
+        for m in st.session_state.get("score_hardest", []):
+            reasons = ", ".join(m["reasons"])
+            st.markdown(f"- **Measure {m['measure']}** ({m['part']}): score {m['difficulty']} — {reasons}")
+    
+    st.markdown("---")
 
 st.set_page_config(page_title="Piano AI Tutor", page_icon="🎹", layout="wide")
 
@@ -21,125 +92,154 @@ This application helps acoustic piano players analyze sheet music and learn musi
 
 st.sidebar.title("Navigation")
 phase = st.sidebar.radio("Select Phase", [
-    "Phase 1: Theory Tutor (RAG)", 
-    "Phase 2: OMR Upload", 
-    "Phase 3: Real-Time Pitch (Beta)"
+    "Final Pipeline",
+    "Phase 3: Real-Time Pitch (Beta)",
 ])
 
-if phase == "Phase 1: Theory Tutor (RAG)":
-    st.header("Phase 1: AI Music Theory Tutor")
-    st.info("Upload a MusicXML file to get started.")
-    
-    uploaded_file = st.file_uploader("Upload MusicXML", type=["xml", "musicxml"])
-    
+if phase == "Final Pipeline":
+    st.header("🎹 Piano AI Tutor: Final Pipeline")
+    st.info("Upload a photo/PDF of sheet music or a MusicXML file to generate the piano roll, analyze difficulty, and chat with it.")
+
+    uploaded_file = st.file_uploader("Upload Sheet Music (Image, PDF, or MusicXML)", type=["pdf", "png", "jpg", "jpeg", "xml", "musicxml", "mxl"])
+
     if uploaded_file is not None:
-        if "processed_file" not in st.session_state or st.session_state.processed_file != uploaded_file.name:
-            with st.spinner("Processing MusicXML..."):
-                # Save to temp file for music21 to parse
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".xml") as tmp:
+        if "final_processed_file" not in st.session_state or st.session_state.final_processed_file != uploaded_file.name:
+            with st.spinner("Processing file..."):
+                ext = os.path.splitext(uploaded_file.name)[1].lower()
+                if not ext: ext = ".png"
+                
+                with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
                     tmp.write(uploaded_file.getvalue())
                     tmp_path = tmp.name
-                
+
                 try:
-                    # 1. Parse
-                    st.write("Parsing score...")
-                    parser = MusicXMLParser()
-                    chunks = parser.parse_to_chunks(tmp_path)
+                    if ext in [".xml", ".musicxml", ".mxl"]:
+                        musicxml_path = tmp_path
+                    else:
+                        omr = AudiverisRunner()
+                        musicxml_path = omr.process_image(tmp_path)
                     
-                    # 2. Embed
-                    st.write("Embedding score into vector database...")
+                    # 1. Parse & Embed for RAG (Phase 1/2)
+                    parser = MusicXMLParser()
+                    chunks = parser.parse_to_chunks(musicxml_path)
                     embedder = DocumentEmbedder()
                     vector_store = embedder.embed_chunks(chunks)
-                    
-                    # 3. Setup QA Chain
-                    st.write("Initializing Llama3 chatbot...")
                     chatbot = MusicTutorChatbot(model_name="llama3")
                     st.session_state.qa_chain = chatbot.get_qa_chain(vector_store)
                     st.session_state.chatbot = chatbot
+
+                    # 2. Analyze Difficulty
+                    display_score_analysis(musicxml_path)
+
+                    # 3. Parse for Piano Roll (Phase 4)
+                    roll_data = parser.parse_to_roll(musicxml_path)
+                    st.session_state.final_roll_data = roll_data
                     
-                    st.session_state.processed_file = uploaded_file.name
-                    st.session_state.messages = [] # Reset chat
-                    st.success(f"Loaded {uploaded_file.name} successfully!")
+                    st.session_state.final_processed_file = uploaded_file.name
+                    st.session_state.messages = []
+                    
                 except Exception as e:
                     st.error(f"Error processing file: {e}")
                 finally:
-                    os.remove(tmp_path)
-        else:
-            st.success(f"Loaded {uploaded_file.name} successfully!")
-
-        st.markdown("### Chat with your score")
-         
-        if "messages" not in st.session_state:
-            st.session_state.messages = []
-            
-        for message in st.session_state.messages:
-            with st.chat_message(message["role"]):
-                st.markdown(message["content"])
-
-        if prompt := st.chat_input("Ask a theory or fingering question..."):
-            st.session_state.messages.append({"role": "user", "content": prompt})
-            with st.chat_message("user"):
-                st.markdown(prompt)
-                
-            with st.chat_message("assistant"):
-                with st.spinner("Thinking..."):
-                    if "qa_chain" in st.session_state:
-                        response = st.session_state.chatbot.get_answer(prompt, st.session_state.qa_chain)
-                    else:
-                        response = "Error: QA Chain not initialized."
-                st.markdown(response)
-            st.session_state.messages.append({"role": "assistant", "content": response})
-
-elif phase == "Phase 2: OMR Upload":
-    st.header("Phase 2: Optical Music Recognition")
-    st.info("Upload a photo of sheet music to digitize and chat with it.")
-    
-    uploaded_image = st.file_uploader("Upload Sheet Music Image", type=["pdf", "png", "jpg", "jpeg"])
-    
-    if uploaded_image is not None:
-        if "processed_image" not in st.session_state or st.session_state.processed_image != uploaded_image.name:
-            with st.spinner("Processing Image/PDF with AI (oemer)... this might take a minute"):
-                ext = os.path.splitext(uploaded_image.name)[1].lower()
-                if not ext:
-                    ext = ".png"
-                with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                    tmp.write(uploaded_image.getvalue())
-                    img_path = tmp.name
-                
-                try:
-                    # 1. OMR
-                    st.write("Running OMR on image...")
-                    omr = OMRProcessor()
-                    musicxml_path = omr.process_image(img_path)
-                    
-                    # 2. Parse
-                    st.write("Parsing generated score...")
-                    parser = MusicXMLParser()
-                    chunks = parser.parse_to_chunks(musicxml_path)
-                    
-                    # 3. Embed
-                    st.write("Embedding score into vector database...")
-                    embedder = DocumentEmbedder()
-                    vector_store = embedder.embed_chunks(chunks)
-                    
-                    # 4. Setup QA Chain
-                    st.write("Initializing chatbot...")
-                    chatbot = MusicTutorChatbot(model_name="llama3")
-                    st.session_state.qa_chain = chatbot.get_qa_chain(vector_store)
-                    st.session_state.chatbot = chatbot
-                    
-                    st.session_state.processed_image = uploaded_image.name
-                    st.session_state.messages = [] # Reset chat
-                    st.success(f"Digitized {uploaded_image.name} successfully!")
-                except Exception as e:
-                    st.error(f"Error processing image: {e}")
-                finally:
-                    os.remove(img_path)
-        else:
-            st.success(f"Digitized {uploaded_image.name} successfully!")
-
-        st.markdown("### Chat with your digitized score")
+                    # Clean up
+                    try:
+                        os.remove(tmp_path)
+                    except:
+                        pass
         
+        # Always render the score analysis (Difficulty, Practice Plan, etc.)
+        render_score_analysis()
+
+        # Render Piano Roll
+        roll_data = st.session_state.get("final_roll_data")
+        if roll_data and roll_data.get("notes"):
+            st.markdown("### 🎹 Interactive Piano Roll")
+            
+            note_count = len(roll_data["notes"])
+            col1, col2, col3 = st.columns(3)
+            col1.metric("Notes", note_count)
+            col2.metric("Tempo", f"{roll_data['tempo_bpm']} BPM")
+            col3.metric("Total Beats", f"{roll_data['total_beats']:.1f}")
+            
+            html = render_piano_roll(roll_data, height=650, key_height=100)
+            components.html(html, height=650, scrolling=False)
+            
+            # Practice mode snippet
+            st.markdown("---")
+            st.markdown("### 🎤 Practice Mode")
+            st.caption("Record yourself playing a measure and upload it to check your notes.")
+            
+            col_measure, col_upload = st.columns([1, 2])
+            with col_measure:
+                all_measures = sorted(set(n["measure"] for n in roll_data["notes"]))
+                min_measure = min((m for m in all_measures if m > 0), default=1)
+                max_measure = max(all_measures) if all_measures else 1
+                max_measure = max(max_measure, min_measure)
+                target_measure = st.number_input(
+                    "Target measure",
+                    min_value=int(min_measure),
+                    max_value=int(max_measure),
+                    value=int(min_measure),
+                    step=1,
+                    key="final_target_measure"
+                )
+
+            with col_upload:
+                practice_audio = st.file_uploader(
+                    "Upload WAV of your attempt",
+                    type=["wav"],
+                    key="final_practice_audio"
+                )
+
+            if practice_audio is not None:
+                with st.spinner("Detecting your notes..."):
+                    from src.audio.pitch_tracker import PitchTracker
+
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                        tmp.write(practice_audio.read())
+                        tmp_audio_path = tmp.name
+
+                    try:
+                        tracker = PitchTracker(sr=22050)
+                        detected = tracker.detect_from_file(tmp_audio_path)
+                    except Exception as e:
+                        st.error(f"Detection failed: {e}")
+                        detected = []
+                    finally:
+                        os.remove(tmp_audio_path)
+
+                # Expected notes for target measure
+                expected_notes = set()
+                for n in roll_data["notes"]:
+                    if n["measure"] == target_measure:
+                        expected_notes.add(n["note"])
+
+                detected_note_names = set(d["note"] for d in detected)
+
+                correct = expected_notes & detected_note_names
+                missing = expected_notes - detected_note_names
+                extra   = detected_note_names - expected_notes
+
+                st.markdown(f"**Measure {target_measure} — Expected:** `{', '.join(sorted(expected_notes)) or 'none'}`")
+                st.markdown(f"**You played:** `{', '.join(sorted(detected_note_names)) or 'nothing detected'}`")
+
+                c1, c2, c3 = st.columns(3)
+                c1.metric("✅ Correct", len(correct))
+                c2.metric("❌ Missing", len(missing))
+                c3.metric("⚠️ Extra", len(extra))
+
+                if not missing and not extra:
+                    st.success("🎉 Perfect! All notes correct. Move to the next measure!")
+                elif not missing:
+                    st.warning(f"Extra notes (not in score): {', '.join(sorted(extra))}")
+                else:
+                    st.error(f"Missing: {', '.join(sorted(missing))}")
+                    if extra:
+                        st.warning(f"Extra (not in score): {', '.join(sorted(extra))}")
+
+        # Render Chat
+        st.markdown("---")
+        st.markdown("### 💬 Chat with your score")
         if "messages" not in st.session_state:
             st.session_state.messages = []
             
@@ -162,5 +262,99 @@ elif phase == "Phase 2: OMR Upload":
             st.session_state.messages.append({"role": "assistant", "content": response})
 
 elif phase == "Phase 3: Real-Time Pitch (Beta)":
-    st.header("Phase 3: Experimental Real-Time Pitch Tracking")
-    st.error("Audio processing is under development.")
+    st.header("🎤 Phase 3: Real-Time Pitch Tracker")
+    st.caption("Upload a WAV file of a piano recording to detect the exact notes played.")
+
+    uploaded_audio = st.file_uploader("Upload WAV file", type=["wav"])
+    
+    if uploaded_audio is not None:
+        if "processed_audio" not in st.session_state or st.session_state.processed_audio != uploaded_audio.name:
+            with st.spinner("Running pitch detection... this might take a moment"):
+                from src.audio.pitch_tracker import PitchTracker
+                
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                    tmp.write(uploaded_audio.getvalue())
+                    tmp_audio_path = tmp.name
+                
+                try:
+                    tracker = PitchTracker(sr=22050)
+                    detected = tracker.detect_from_file(tmp_audio_path)
+                    st.session_state.detected_notes = detected
+                    st.session_state.processed_audio = uploaded_audio.name
+                except Exception as e:
+                    st.error(f"Detection failed: {e}")
+                    st.session_state.detected_notes = []
+                finally:
+                    os.remove(tmp_audio_path)
+        
+        detected = st.session_state.get("detected_notes", [])
+        
+        if not detected:
+            st.warning("No notes detected. Try a recording with clearer piano sounds.")
+        else:
+            st.success(f"Detected {len(detected)} note(s)!")
+            st.markdown("### Detected Notes")
+            cols = st.columns(len(detected))
+            for i, note in enumerate(detected):
+                conf = note["confidence"]
+                color = "🟢" if conf > 0.7 else ("🟡" if conf > 0.4 else "🔴")
+                cols[i].metric(
+                    label=color + " " + note["note"],
+                    value=f"MIDI {note['midi']}",
+                    delta=f"{conf*100:.0f}% confidence"
+                )
+
+            # Cross-phase comparison (only if a score is loaded)
+            if "score_metrics" in st.session_state:
+                st.markdown("---")
+                st.markdown("### 🎼 Compare with Loaded Score")
+                st.caption("A score is loaded from Phase 1/2. Enter a measure number to compare its notes against what you just played.")
+
+                measure_num = st.number_input(
+                    "Measure number to compare",
+                    min_value=1,
+                    max_value=st.session_state.score_metrics.get("total_measures", 100),
+                    value=1,
+                    step=1
+                )
+
+                if st.button("Compare Notes"):
+                    if "score_file_path" in st.session_state:
+                        import music21
+                        try:
+                            score = music21.converter.parse(st.session_state.score_file_path).stripTies()
+                            # Get notes from the specified measure across all parts
+                            expected_notes = set()
+                            for part in score.parts:
+                                for measure in part.getElementsByClass('Measure'):
+                                    if measure.number == measure_num:
+                                        for el in measure.notes:
+                                            if hasattr(el, 'pitch'):
+                                                expected_notes.add(el.pitch.name + str(el.pitch.octave))
+                                            elif hasattr(el, 'pitches'):
+                                                for p in el.pitches:
+                                                    expected_notes.add(p.name + str(p.octave))
+
+                            detected_note_names = set(n["note"] for n in detected)
+
+                            correct = expected_notes & detected_note_names
+                            missing = expected_notes - detected_note_names
+                            extra = detected_note_names - expected_notes
+
+                            col1, col2, col3 = st.columns(3)
+                            col1.metric("✅ Correct", len(correct))
+                            col2.metric("❌ Missing", len(missing))
+                            col3.metric("⚠️ Extra", len(extra))
+
+                            if correct:
+                                st.success(f"Correct: {', '.join(sorted(correct))}")
+                            if missing:
+                                st.error(f"Missing: {', '.join(sorted(missing))}")
+                            if extra:
+                                st.warning(f"Extra (not in score): {', '.join(sorted(extra))}")
+                        except Exception as e:
+                            st.error(f"Could not compare: {e}")
+                    else:
+                        st.info("Score file path not found in session. Please re-upload the score in Phase 1.")
+    else:
+        st.info("👆 Upload a WAV file above to get started. You can record yourself playing single notes, intervals, or chords.")

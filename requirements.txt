@@ -7,7 +7,7 @@ qdrant-client==1.9.0  # Vector database client
 langchain==0.2.6      # LLM orchestration
 langchain-community==0.2.6
 sentence-transformers==3.0.1 # Local embeddings
-oemer==0.1.7          # OMR model
+
 
 # Phase 3: Audio (Future)
 librosa==0.10.2
