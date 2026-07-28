@@ -82,7 +82,7 @@ def render_score_analysis():
     
     st.markdown("---")
 
-st.set_page_config(page_title="Piano AI Tutor", page_icon="🎹", layout="wide")
+st.set_page_config(page_title="Piano AI Tutor", page_icon="src/ui/assets/app_icon.png", layout="wide")
 
 st.title("🎹 Piano RAG Web")
 st.markdown("""
@@ -100,52 +100,150 @@ if phase == "Final Pipeline":
     st.header("🎹 Piano AI Tutor: Final Pipeline")
     st.info("Upload a photo/PDF of sheet music or a MusicXML file to generate the piano roll, analyze difficulty, and chat with it.")
 
-    uploaded_file = st.file_uploader("Upload Sheet Music (Image, PDF, or MusicXML)", type=["pdf", "png", "jpg", "jpeg", "xml", "musicxml", "mxl"])
+    uploaded_files = st.file_uploader("Upload Sheet Music (Image, PDF, or MusicXML)", type=["pdf", "png", "jpg", "jpeg", "xml", "musicxml", "mxl"], accept_multiple_files=True)
+    
+    omr_engine = st.radio("OMR Engine", ["Fast (Audiveris)", "Pro (Oemer)"], horizontal=True)
 
-    if uploaded_file is not None:
-        if "final_processed_file" not in st.session_state or st.session_state.final_processed_file != uploaded_file.name:
-            with st.spinner("Processing file..."):
-                ext = os.path.splitext(uploaded_file.name)[1].lower()
-                if not ext: ext = ".png"
-                
-                with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                    tmp.write(uploaded_file.getvalue())
-                    tmp_path = tmp.name
-
-                try:
-                    if ext in [".xml", ".musicxml", ".mxl"]:
-                        musicxml_path = tmp_path
-                    else:
-                        omr = AudiverisRunner()
-                        musicxml_path = omr.process_image(tmp_path)
+    if uploaded_files:
+        submit = st.button("Submit ➡️", type="primary")
+        
+        file_names_key = "|".join([f.name for f in uploaded_files])
+        is_already_processed = st.session_state.get("final_processed_file") == file_names_key
+        
+        if submit or is_already_processed:
+            if not is_already_processed:
+                with st.spinner("Processing file(s)..."):
+                    base_name = os.path.splitext(uploaded_files[0].name)[0]
                     
-                    # 1. Parse & Embed for RAG (Phase 1/2)
-                    parser = MusicXMLParser()
-                    chunks = parser.parse_to_chunks(musicxml_path)
-                    embedder = DocumentEmbedder()
-                    vector_store = embedder.embed_chunks(chunks)
-                    chatbot = MusicTutorChatbot(model_name="llama3")
-                    st.session_state.qa_chain = chatbot.get_qa_chain(vector_store)
-                    st.session_state.chatbot = chatbot
-
-                    # 2. Analyze Difficulty
-                    display_score_analysis(musicxml_path)
-
-                    # 3. Parse for Piano Roll (Phase 4)
-                    roll_data = parser.parse_to_roll(musicxml_path)
-                    st.session_state.final_roll_data = roll_data
-                    
-                    st.session_state.final_processed_file = uploaded_file.name
-                    st.session_state.messages = []
-                    
-                except Exception as e:
-                    st.error(f"Error processing file: {e}")
-                finally:
-                    # Clean up
                     try:
-                        os.remove(tmp_path)
-                    except:
-                        pass
+                        import tempfile
+                        from PIL import Image
+                        import io
+                        
+                        with tempfile.TemporaryDirectory() as tmp_dir:
+                            # Case 1: MusicXML
+                            if len(uploaded_files) == 1 and uploaded_files[0].name.lower().endswith(('.xml', '.musicxml', '.mxl')):
+                                final_out_dir = os.path.join(os.getcwd(), "data", "raw_musicxml")
+                                os.makedirs(final_out_dir, exist_ok=True)
+                                musicxml_path = os.path.join(final_out_dir, uploaded_files[0].name)
+                                
+                                with open(musicxml_path, "wb") as f:
+                                    f.write(uploaded_files[0].getvalue())
+                                    
+                            # Case 2: PDF
+                            elif len(uploaded_files) == 1 and uploaded_files[0].name.lower().endswith('.pdf'):
+                                input_path = os.path.join(tmp_dir, uploaded_files[0].name)
+                                with open(input_path, "wb") as f:
+                                    f.write(uploaded_files[0].getvalue())
+                                    
+                                if "Pro" in omr_engine:
+                                    # Oemer cannot read PDFs — convert pages to images first
+                                    from pdf2image import convert_from_path
+                                    from src.omr.oemer_runner import OemerRunner
+                                    pages = convert_from_path(input_path, dpi=200)
+                                    saved_paths = []
+                                    for idx, page in enumerate(pages):
+                                        p = os.path.join(tmp_dir, f"{base_name}_page{idx}.png")
+                                        page.save(p, format="PNG")
+                                        saved_paths.append(p)
+                                    omr = OemerRunner()
+                                    musicxml_path = omr.process_images(saved_paths, base_name)
+                                else:
+                                    omr = AudiverisRunner()
+                                    musicxml_path = omr.process_image(input_path)
+                                
+                            # Case 3: Images (Single or Multiple)
+                            else:
+                                from PIL import ImageEnhance
+                                raw_images = [f for f in uploaded_files if not f.name.lower().endswith('.pdf')]
+                                if not raw_images:
+                                    raise ValueError("No valid image files found in the upload.")
+
+                                if "Pro" in omr_engine:
+                                    # Oemer is a neural network — feed clean images, no contrast hacking
+                                    from src.omr.oemer_runner import OemerRunner
+                                    saved_paths = []
+                                    for i, f in enumerate(raw_images):
+                                        img = Image.open(io.BytesIO(f.getvalue())).convert('RGB')
+                                        p = os.path.join(tmp_dir, f"{base_name}_{i}.png")
+                                        img.save(p, format="PNG")
+                                        saved_paths.append(p)
+                                    omr = OemerRunner()
+                                    musicxml_path = omr.process_images(saved_paths, base_name)
+                                else:
+                                    # Audiveris: binarize + boost contrast/sharpness and cap resolution
+                                    images = []
+                                    for f in raw_images:
+                                        img = Image.open(io.BytesIO(f.getvalue())).convert('RGB')
+                                        
+                                        # Step 1: Boost contrast and sharpness
+                                        img = ImageEnhance.Contrast(img).enhance(1.5)
+                                        img = ImageEnhance.Sharpness(img).enhance(1.5)
+                                        
+                                        # Step 2: Adaptive binarization — converts gray anti-aliasing to pure B&W.
+                                        # This is the most impactful step for dense sheets with many accidentals/stacked chords.
+                                        gray = img.convert('L')
+                                        # Use a simple global threshold at the midpoint (127).
+                                        # For scanned sheets this works well; Otsu-like would need numpy.
+                                        threshold = 140  # slightly above midpoint: ink = dark, paper = light
+                                        binary = gray.point(lambda p: 255 if p > threshold else 0, mode='L')
+                                        img = binary.convert('RGB')
+                                        
+                                        # Step 3: Cap resolution (Audiveris crashes > 18MP or fails < 4MP)
+                                        pixels = img.width * img.height
+                                        if pixels > 18000000:
+                                            scale = (18000000 / pixels) ** 0.5
+                                            img = img.resize((int(img.width * scale), int(img.height * scale)), Image.Resampling.LANCZOS)
+                                        elif pixels < 4000000:
+                                            scale = (8000000 / pixels) ** 0.5
+                                            img = img.resize((int(img.width * scale), int(img.height * scale)), Image.Resampling.LANCZOS)
+                                        images.append(img)
+
+                                    if len(images) == 1:
+                                        input_path = os.path.join(tmp_dir, f"{base_name}.png")
+                                        images[0].save(input_path, format="PNG", dpi=(300, 300))
+                                    else:
+                                        # Merge pages into a single PDF for Audiveris
+                                        input_path = os.path.join(tmp_dir, f"{base_name}.pdf")
+                                        images[0].save(input_path, save_all=True, append_images=images[1:], resolution=300.0)
+                                    
+                                    omr = AudiverisRunner()
+                                    musicxml_path = omr.process_image(input_path)
+
+                        st.session_state.final_musicxml_path = musicxml_path
+                        st.session_state.final_musicxml_name = os.path.basename(musicxml_path)
+                        
+                        # 1. Parse & Embed for RAG (Phase 1/2)
+                        parser = MusicXMLParser()
+                        chunks = parser.parse_to_chunks(musicxml_path)
+                        embedder = DocumentEmbedder()
+                        vector_store = embedder.embed_chunks(chunks)
+                        chatbot = MusicTutorChatbot(model_name="llama3")
+                        st.session_state.qa_chain = chatbot.get_qa_chain(vector_store)
+                        st.session_state.chatbot = chatbot
+
+                        # 2. Analyze Difficulty
+                        display_score_analysis(musicxml_path)
+
+                        # 3. Parse for Piano Roll (Phase 4)
+                        roll_data = parser.parse_to_roll(musicxml_path, fix_omr_lh_octave=False)
+                        st.session_state.final_roll_data = roll_data
+                        
+                        st.session_state.final_processed_file = file_names_key
+                        st.session_state.messages = []
+                        
+                    except Exception as e:
+                        st.error(f"Error processing file: {e}")
+                        
+        # Download button for the MusicXML file
+        if st.session_state.get("final_musicxml_path") and os.path.exists(st.session_state.final_musicxml_path):
+            with open(st.session_state.final_musicxml_path, "rb") as f:
+                st.download_button(
+                    label="📥 Download MusicXML",
+                    data=f,
+                    file_name=st.session_state.final_musicxml_name,
+                    mime="application/xml"
+                )
         
         # Always render the score analysis (Difficulty, Practice Plan, etc.)
         render_score_analysis()
@@ -153,7 +251,7 @@ if phase == "Final Pipeline":
         # Render Piano Roll
         roll_data = st.session_state.get("final_roll_data")
         if roll_data and roll_data.get("notes"):
-            st.markdown("### 🎹 Interactive Piano Roll")
+            st.markdown("### 🎹 Interactive Piano Roll")    
             
             note_count = len(roll_data["notes"])
             col1, col2, col3 = st.columns(3)

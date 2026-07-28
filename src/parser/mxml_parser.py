@@ -55,7 +55,7 @@ class MusicXMLParser:
 
         return chunks
 
-    def parse_to_roll(self, file_path: str) -> dict:
+    def parse_to_roll(self, file_path: str, fix_omr_lh_octave: bool = False) -> dict:
         """
         Parses a MusicXML file into a piano roll data structure for visualization.
 
@@ -99,6 +99,8 @@ class MusicXMLParser:
                     duration_beats = float(element.duration.quarterLength)
 
                     if element.isNote:
+                        if fix_omr_lh_octave and part_idx == 1 and element.pitch.octave is not None:
+                            element.pitch.octave -= 2
                         notes.append({
                             "note": element.nameWithOctave,
                             "midi": element.pitch.midi,
@@ -109,6 +111,8 @@ class MusicXMLParser:
                         })
                     elif element.isChord:
                         for n in element.notes:
+                            if fix_omr_lh_octave and part_idx == 1 and n.pitch.octave is not None:
+                                n.pitch.octave -= 2
                             notes.append({
                                 "note": n.nameWithOctave,
                                 "midi": n.pitch.midi,
