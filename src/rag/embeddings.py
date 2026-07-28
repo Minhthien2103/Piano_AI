@@ -14,11 +14,12 @@ class DocumentEmbedder:
         Embeds the text chunks and stores them in a local Qdrant vector database.
         Returns the vector store object.
         """
-        # For this MVP, we recreate the collection for each upload to keep things simple
+        # For this MVP, we recreate the collection for each upload to keep things simple.
+        # Using in-memory storage to prevent file lock crashes when uploading new songs.
         vector_store = Qdrant.from_texts(
             texts=chunks,
             embedding=self.embeddings,
-            path=self.persist_dir,
+            location=":memory:",
             collection_name=collection_name,
             force_recreate=True
         )

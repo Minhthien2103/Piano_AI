@@ -131,6 +131,7 @@
         <input id="tempo-input" type="number" min="20" max="300" value="__BPM__">
         <span>BPM</span>
       </div>
+      <input type="range" id="timeline" min="-4" max="__TOTAL_BEATS__" value="-4" step="0.1" style="flex: 1; margin: 0 16px; cursor: pointer;">
       <span id="info">__NOTE_COUNT__ notes &nbsp;·&nbsp; __TIME_SIG__</span>
     </div>
     <canvas id="roll-canvas"></canvas>
@@ -151,6 +152,12 @@
     let activeMidis = new Set();
 
     // ─── Audio synth (Tone.js) ────────────────────────────────────────────
+    const reverb = new Tone.Freeverb({
+      roomSize: 0.85,
+      dampening: 3000
+    }).toDestination();
+    reverb.wet.value = 0.4;
+
     const synth = new Tone.Sampler({
       urls: {
         A0: "A0.mp3", C1: "C1.mp3", "D#1": "Ds1.mp3", "F#1": "Fs1.mp3",
@@ -162,9 +169,9 @@
         A6: "A6.mp3", C7: "C7.mp3", "D#7": "Ds7.mp3", "F#7": "Fs7.mp3",
         A7: "A7.mp3", C8: "C8.mp3"
       },
-      release: 1,
+      release: 2, // Longer release simulates sustain pedal
       baseUrl: "https://tonejs.github.io/audio/salamander/"
-    }).toDestination();
+    }).connect(reverb);
     synth.volume.value = -2;
 
     function clearScheduled() {
@@ -376,12 +383,20 @@
     // ─── Animation loop ───────────────────────────────────────────────────
     function animate(timestamp) {
       if (playing) {
-        // Sync visual beat EXACTLY to the Tone audio engine ticks!
-        currentBeat = baseBeat + (Tone.Transport.ticks / Tone.Transport.PPQ);
+        // Sync visual beat EXACTLY to the Tone audio engine ticks, compensating for hardware output latency
+        const latencySecs = Tone.context.lookAhead + (Tone.context.outputLatency || 0.03);
+        const latencyBeats = latencySecs * (bpm / 60);
+        
+        let visualBeat = baseBeat + (Tone.Transport.ticks / Tone.Transport.PPQ) - latencyBeats;
+        if (visualBeat < baseBeat && Tone.Transport.ticks < 10) visualBeat = baseBeat; // Prevent jitter on start
+        
+        currentBeat = visualBeat;
+        
         if (currentBeat >= TOTAL_BEATS) {
           currentBeat = TOTAL_BEATS;
           setPlaying(false);
         }
+        document.getElementById('timeline').value = currentBeat;
       }
       drawRoll();
       requestAnimationFrame(animate);
@@ -415,7 +430,21 @@
       setPlaying(false);
       currentBeat = -4;
       baseBeat = -4;
+      document.getElementById('timeline').value = -4;
       drawRoll();
+    });
+
+    // ─── Timeline scrubber ───────────────────────────────────────────────
+    const timeline = document.getElementById('timeline');
+    timeline.addEventListener('input', (e) => {
+      currentBeat = parseFloat(e.target.value);
+      baseBeat = currentBeat;
+      if (playing) {
+        clearScheduled();
+        scheduleAudio();
+      } else {
+        drawRoll();
+      }
     });
 
     // ─── Tempo input ─────────────────────────────────────────────────────
