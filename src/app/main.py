@@ -218,7 +218,7 @@ if phase == "Final Pipeline":
                         chunks = parser.parse_to_chunks(musicxml_path)
                         embedder = DocumentEmbedder()
                         vector_store = embedder.embed_chunks(chunks)
-                        chatbot = MusicTutorChatbot(model_name="llama3")
+                        chatbot = MusicTutorChatbot(model_name="qwen2.5:7b")
                         st.session_state.qa_chain = chatbot.get_qa_chain(vector_store)
                         st.session_state.chatbot = chatbot
 
@@ -264,47 +264,48 @@ if phase == "Final Pipeline":
             
             # Practice mode snippet
             st.markdown("---")
-            st.markdown("### 🎤 Practice Mode")
-            st.caption("Record yourself playing a measure and upload it to check your notes.")
+            st.markdown("### 🎤 Practice Mode (Auto Score Following)")
+            st.caption("Record yourself playing a measure. The AI will automatically detect which measure you played and grade you!")
             
-            col_measure, col_upload = st.columns([1, 2])
-            with col_measure:
-                all_measures = sorted(set(n["measure"] for n in roll_data["notes"]))
-                min_measure = min((m for m in all_measures if m > 0), default=1)
-                max_measure = max(all_measures) if all_measures else 1
-                max_measure = max(max_measure, min_measure)
-                target_measure = st.number_input(
-                    "Target measure",
-                    min_value=int(min_measure),
-                    max_value=int(max_measure),
-                    value=int(min_measure),
-                    step=1,
-                    key="final_target_measure"
-                )
+            col_up2, col_rec2 = st.columns(2)
+            with col_up2:
+                practice_audio = st.file_uploader("Upload WAV", type=["wav"], key="final_practice_audio")
+            with col_rec2:
+                from streamlit_mic_recorder import mic_recorder
+                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                recorded_practice = mic_recorder(start_prompt="🔴 Record", stop_prompt="⏹️ Stop", key='recorder_final')
 
-            with col_upload:
-                practice_audio = st.file_uploader(
-                    "Upload WAV of your attempt",
-                    type=["wav"],
-                    key="final_practice_audio"
-                )
-
+            audio_bytes = None
+            
             if practice_audio is not None:
-                with st.spinner("Detecting your notes..."):
+                audio_bytes = practice_audio.read()
+            elif recorded_practice is not None:
+                audio_bytes = recorded_practice['bytes']
+
+            if audio_bytes is not None:
+                with st.spinner("Detecting your notes and aligning with the score..."):
                     from src.audio.pitch_tracker import PitchTracker
+                    from src.audio.score_follower import ScoreFollower
 
                     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                        tmp.write(practice_audio.read())
+                        tmp.write(audio_bytes)
                         tmp_audio_path = tmp.name
 
                     try:
-                        tracker = PitchTracker(sr=22050)
+                        tracker = PitchTracker()
                         detected = tracker.detect_from_file(tmp_audio_path)
+                        
+                        follower = ScoreFollower()
+                        target_measure = follower.find_target_measure(detected, roll_data)
+                        
                     except Exception as e:
                         st.error(f"Detection failed: {e}")
                         detected = []
+                        target_measure = 1
                     finally:
                         os.remove(tmp_audio_path)
+                        
+                st.info(f"🎯 **Auto-detected Measure {target_measure}**")
 
                 # Expected notes for target measure
                 expected_notes = set()
@@ -361,24 +362,42 @@ if phase == "Final Pipeline":
 
 elif phase == "Phase 3: Real-Time Pitch (Beta)":
     st.header("🎤 Phase 3: Real-Time Pitch Tracker")
-    st.caption("Upload a WAV file of a piano recording to detect the exact notes played.")
+    st.caption("Upload a WAV file or record your piano directly to detect the exact notes played.")
 
-    uploaded_audio = st.file_uploader("Upload WAV file", type=["wav"])
+    from streamlit_mic_recorder import mic_recorder
+    
+    col_up, col_rec = st.columns(2)
+    with col_up:
+        uploaded_audio = st.file_uploader("Upload WAV file", type=["wav"])
+    with col_rec:
+        st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+        recorded_audio = mic_recorder(start_prompt="🔴 Start Recording", stop_prompt="⏹️ Stop Recording", key='recorder')
+
+    audio_bytes = None
+    audio_name = None
     
     if uploaded_audio is not None:
-        if "processed_audio" not in st.session_state or st.session_state.processed_audio != uploaded_audio.name:
+        audio_bytes = uploaded_audio.getvalue()
+        audio_name = uploaded_audio.name
+    elif recorded_audio is not None:
+        audio_bytes = recorded_audio['bytes']
+        # Use a unique name based on id so we re-process when a new recording is made
+        audio_name = f"recorded_audio_{recorded_audio['id']}.wav"
+    
+    if audio_bytes is not None:
+        if "processed_audio" not in st.session_state or st.session_state.processed_audio != audio_name:
             with st.spinner("Running pitch detection... this might take a moment"):
                 from src.audio.pitch_tracker import PitchTracker
                 
                 with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                    tmp.write(uploaded_audio.getvalue())
+                    tmp.write(audio_bytes)
                     tmp_audio_path = tmp.name
                 
                 try:
-                    tracker = PitchTracker(sr=22050)
+                    tracker = PitchTracker()
                     detected = tracker.detect_from_file(tmp_audio_path)
                     st.session_state.detected_notes = detected
-                    st.session_state.processed_audio = uploaded_audio.name
+                    st.session_state.processed_audio = audio_name
                 except Exception as e:
                     st.error(f"Detection failed: {e}")
                     st.session_state.detected_notes = []
