@@ -2,4 +2,5 @@
 echo Creating Oemer Conda Environment...
 call C:\Users\Lenovo\anaconda3\Scripts\conda.exe create -n oemer_env python=3.10 -y
 echo Installing dependencies (this will take a moment)...
-call C:\Users\Lenovo\anaconda3\envs\oemer_env\Scripts\pip.exe install onnxruntime==1.15.1 onnxruntime-gpu==1.15.1 " numpy<2\n
+call C:\Users\Lenovo\anaconda3\envs\oemer_env\Scripts\pip.exe install oemer onnxruntime==1.15.1 onnxruntime-gpu==1.15.1 "numpy<2"
+pause

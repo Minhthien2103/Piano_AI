@@ -1,0 +1,1006 @@
+/**
+ * Piano AI Studio — Frontend Application Controller
+ * Explicit session store guarantees clearing or replacing a score resets all UI views cleanly.
+ */
+
+import { PianoRollController } from "./piano_roll.js?v=20261128b";
+
+const state = {
+  queuedFiles: [],
+  omrEngine: "audiveris",
+  uploadAbort: null,
+  session: null, // { sessionId, filename, musicxmlName, omrEngine, rollData, analysis, ragReady, ragError }
+  chatHistory: [],
+  mediaRecorder: null,
+  recordedChunks: [],
+  recordTimerId: null,
+  recordSeconds: 0,
+  lastPracticeMeasure: 1,
+};
+
+const el = (id) => document.getElementById(id);
+
+const dom = {
+  // Topbar
+  scorePill: el("active-score-pill"),
+  scoreName: el("active-score-name"),
+  scoreEngine: el("active-score-engine"),
+  btnClearScore: el("btn-clear-score"),
+  btnNewUpload: el("btn-new-upload"),
+  btnDownloadXml: el("btn-download-xml"),
+  btnModelsModal: el("btn-models-modal"),
+  btnToggleTheme: el("btn-toggle-theme"),
+  btnTogglePanel: el("btn-toggle-panel"),
+
+  // Views
+  uploadView: el("upload-view"),
+  studioView: el("studio-view"),
+  sidePanel: el("side-panel"),
+
+  // Upload
+  dropzone: el("dropzone"),
+  fileInput: el("file-input"),
+  queuedWrap: el("queued-files-wrap"),
+  queuedCount: el("queued-count"),
+  queuedList: el("queued-files-list"),
+  btnClearQueue: el("btn-clear-queue"),
+  omrSegmented: el("omr-segmented"),
+  omrHint: el("omr-hint"),
+  chkFixLh: el("chk-fix-lh"),
+  uploadError: el("upload-error"),
+  btnProcessScore: el("btn-process-score"),
+  uploadLoading: el("upload-loading"),
+  uploadLoadingText: el("upload-loading-text"),
+  uploadLoadingStep: el("upload-loading-step"),
+  uploadProgressFill: el("upload-progress-fill"),
+  btnCancelProcess: el("btn-cancel-process"),
+  studioWarnings: el("studio-warnings"),
+
+  // Metrics & Piano Roll
+  metricDifficulty: el("metric-difficulty"),
+  metricLevel: el("metric-level"),
+  metricKey: el("metric-key"),
+  metricTime: el("metric-time"),
+  metricMeasures: el("metric-measures"),
+  metricNotes: el("metric-notes"),
+
+  btnRollPlay: el("btn-roll-play"),
+  iconPlay: el("icon-play"),
+  iconPause: el("icon-pause"),
+  labelRollPlay: el("label-roll-play"),
+  btnRollReset: el("btn-roll-reset"),
+  rollReadout: el("roll-readout"),
+  rollScrubber: el("roll-scrubber"),
+  rollBpm: el("roll-bpm"),
+  rollCanvas: el("roll-canvas"),
+  keyCanvas: el("key-canvas"),
+
+  // Practice
+  measureSelect: el("practice-measure-select"),
+  practiceLoading: el("practice-loading"),
+  btnRecordMic: el("btn-record-mic"),
+  recordLabel: el("record-label"),
+  btnUploadPractice: el("btn-upload-practice"),
+  practiceFileInput: el("practice-file-input"),
+  practiceError: el("practice-error"),
+  practiceResult: el("practice-result"),
+  btnJumpDetected: el("btn-jump-detected"),
+  resMeasureNum: el("res-measure-num"),
+  resModeTag: el("res-mode-tag"),
+  resCorrectCount: el("res-correct-count"),
+  resMissingCount: el("res-missing-count"),
+  resExtraCount: el("res-extra-count"),
+  resCorrectNotes: el("res-correct-notes"),
+  resMissingNotes: el("res-missing-notes"),
+  resExtraNotes: el("res-extra-notes"),
+  btnClosePracticeRes: el("btn-close-practice-res"),
+
+  // Side Panel (Chat & Analysis)
+  panelTabs: document.querySelectorAll(".panel-tab"),
+  tabChat: el("tab-chat"),
+  tabAnalysis: el("tab-analysis"),
+  chatEmptyScore: el("chat-empty-score"),
+  chatActiveWrap: el("chat-active-wrap"),
+  chatRagWarning: el("chat-rag-warning"),
+  chatMessages: el("chat-messages"),
+  chatSuggestions: el("chat-suggestions"),
+  chatForm: el("chat-form"),
+  chatInput: el("chat-input"),
+  btnClearChat: el("btn-clear-chat"),
+  btnSendChat: el("btn-send-chat"),
+
+  analysisEmptyScore: el("analysis-empty-score"),
+  analysisActiveWrap: el("analysis-active-wrap"),
+  breakdownList: el("breakdown-list"),
+  hardestList: el("hardest-list"),
+  practicePlanContent: el("practice-plan-content"),
+
+  // Models Modal
+  modelsModal: el("models-modal"),
+  btnCloseModels: el("btn-close-models"),
+  modelsTableBody: el("models-table-body"),
+};
+
+/* --------------------------------------------------------------------------
+   Initialize Piano Roll Controller
+   -------------------------------------------------------------------------- */
+const pianoRoll = new PianoRollController({
+  rollCanvas: dom.rollCanvas,
+  keyCanvas: dom.keyCanvas,
+  onPositionChange: ({ beat, measure }) => {
+    dom.rollScrubber.value = beat;
+    const bStr = beat < 0 ? beat.toFixed(1) : beat.toFixed(1);
+    dom.rollReadout.textContent = `M${measure} · ${bStr}b`;
+  },
+  onPlayStateChange: (isPlaying) => {
+    dom.iconPlay.classList.toggle("hidden", isPlaying);
+    dom.iconPause.classList.toggle("hidden", !isPlaying);
+    dom.labelRollPlay.textContent = isPlaying ? "Pause" : "Play";
+  },
+});
+
+/* --------------------------------------------------------------------------
+   Theme & Panel Controls
+   -------------------------------------------------------------------------- */
+dom.btnToggleTheme.addEventListener("click", () => {
+  const cur = document.documentElement.getAttribute("data-theme") || "light";
+  const next = cur === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  try {
+    localStorage.setItem("piano_ai_theme", next);
+  } catch (_) {}
+});
+
+dom.btnTogglePanel.addEventListener("click", () => {
+  const collapsed = dom.sidePanel.classList.toggle("collapsed");
+  dom.btnTogglePanel.classList.toggle("active", !collapsed);
+});
+
+dom.panelTabs.forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const target = btn.dataset.tab;
+    dom.panelTabs.forEach((b) => {
+      const active = b === btn;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
+    dom.tabChat.classList.toggle("hidden", target !== "chat");
+    dom.tabAnalysis.classList.toggle("hidden", target !== "analysis");
+  });
+});
+
+/* --------------------------------------------------------------------------
+   Score Lifecycle — Guaranteed Clean Reset (Fixes Stale Sheet Bug)
+   -------------------------------------------------------------------------- */
+async function clearActiveScore({ deleteBackend = true } = {}) {
+  const prevId = state.session?.sessionId;
+  state.session = null;
+  state.chatHistory = [];
+
+  stopMicRecordingIfActive();
+  pianoRoll.clear();
+
+  // Hide active score UI immediately
+  dom.scorePill.classList.add("hidden");
+  dom.btnNewUpload.classList.add("hidden");
+  dom.btnDownloadXml.classList.add("hidden");
+  dom.btnDownloadXml.removeAttribute("href");
+
+  dom.studioView.classList.add("hidden");
+  dom.studioWarnings.classList.add("hidden");
+  dom.studioWarnings.textContent = "";
+  dom.uploadView.classList.remove("hidden");
+
+  // Reset Practice UI
+  dom.practiceResult.classList.add("hidden");
+  dom.practiceError.classList.add("hidden");
+  dom.practiceFileInput.value = "";
+
+  // Reset Side Panel
+  dom.chatActiveWrap.classList.add("hidden");
+  dom.chatEmptyScore.classList.remove("hidden");
+  resetChatThreadUI();
+
+  dom.analysisActiveWrap.classList.add("hidden");
+  dom.analysisEmptyScore.classList.remove("hidden");
+  dom.breakdownList.innerHTML = "";
+  dom.hardestList.innerHTML = "";
+  dom.practicePlanContent.innerHTML = "";
+
+  if (deleteBackend && prevId) {
+    try {
+      await fetch(`/api/score/${encodeURIComponent(prevId)}`, { method: "DELETE" });
+    } catch (_) {}
+  }
+}
+
+dom.btnClearScore.addEventListener("click", () => {
+  state.queuedFiles = [];
+  dom.fileInput.value = "";
+  renderQueuedFiles();
+  clearActiveScore({ deleteBackend: true });
+});
+
+dom.btnNewUpload.addEventListener("click", () => {
+  state.queuedFiles = [];
+  dom.fileInput.value = "";
+  renderQueuedFiles();
+  clearActiveScore({ deleteBackend: true });
+});
+
+/* --------------------------------------------------------------------------
+   Upload Queue & Score Processing
+   -------------------------------------------------------------------------- */
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isDirectMusicXMLQueue(files) {
+  return (
+    files.length === 1 &&
+    /\.(xml|musicxml|mxl)$/i.test(files[0].name)
+  );
+}
+
+function renderQueuedFiles() {
+  const files = state.queuedFiles;
+  dom.uploadError.classList.add("hidden");
+
+  if (!files.length) {
+    dom.queuedWrap.classList.add("hidden");
+    dom.queuedList.innerHTML = "";
+    dom.btnProcessScore.disabled = true;
+    dom.omrSegmented.classList.remove("disabled");
+    dom.omrHint.textContent = "Chọn Audiveris cho bản nhạc sạch, Oemer cho sheet phức tạp";
+    return;
+  }
+
+  dom.queuedWrap.classList.remove("hidden");
+  dom.queuedCount.textContent = `Đã chọn ${files.length} tệp`;
+  dom.btnProcessScore.disabled = false;
+
+  const directXml = isDirectMusicXMLQueue(files);
+  dom.omrSegmented.classList.toggle("disabled", directXml);
+  dom.omrHint.textContent = directXml
+    ? "File MusicXML trực tiếp — bỏ qua bước nhận diện OMR"
+    : "Chọn Audiveris cho bản nhạc sạch, Oemer cho sheet phức tạp";
+
+  dom.queuedList.innerHTML = "";
+  files.forEach((file, idx) => {
+    const li = document.createElement("li");
+    li.className = "queued-item";
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "queued-item-name";
+    nameSpan.textContent = file.name;
+
+    const metaDiv = document.createElement("div");
+    metaDiv.className = "queued-item-meta";
+
+    const sizeSpan = document.createElement("span");
+    sizeSpan.className = "tabular";
+    sizeSpan.textContent = formatBytes(file.size);
+
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "pill-close";
+    rmBtn.title = "Bỏ tệp này";
+    rmBtn.innerHTML = `<svg class="icon-xs" viewBox="0 0 14 14" fill="none"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+    rmBtn.addEventListener("click", () => {
+      state.queuedFiles.splice(idx, 1);
+      renderQueuedFiles();
+    });
+
+    metaDiv.append(sizeSpan, rmBtn);
+    li.append(nameSpan, metaDiv);
+    dom.queuedList.appendChild(li);
+  });
+}
+
+function addFilesToQueue(fileList) {
+  const allowed = /\.(pdf|png|jpg|jpeg|xml|musicxml|mxl)$/i;
+  const incoming = Array.from(fileList || []).filter((f) => allowed.test(f.name));
+  if (!incoming.length) {
+    showUploadError("Định dạng tệp không hợp lệ. Hãy chọn PDF, PNG, JPG hoặc MusicXML.");
+    return;
+  }
+  state.queuedFiles = incoming;
+  renderQueuedFiles();
+}
+
+function showUploadError(msg) {
+  dom.uploadError.textContent = msg;
+  dom.uploadError.classList.remove("hidden");
+}
+
+dom.dropzone.addEventListener("click", () => dom.fileInput.click());
+dom.dropzone.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    dom.fileInput.click();
+  }
+});
+
+dom.fileInput.addEventListener("change", (e) => {
+  if (e.target.files?.length) {
+    addFilesToQueue(e.target.files);
+  }
+});
+
+dom.dropzone.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  dom.dropzone.classList.add("dragover");
+});
+dom.dropzone.addEventListener("dragleave", () => dom.dropzone.classList.remove("dragover"));
+dom.dropzone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dom.dropzone.classList.remove("dragover");
+  if (e.dataTransfer?.files?.length) {
+    addFilesToQueue(e.dataTransfer.files);
+  }
+});
+
+dom.btnClearQueue.addEventListener("click", () => {
+  state.queuedFiles = [];
+  dom.fileInput.value = "";
+  renderQueuedFiles();
+});
+
+dom.omrSegmented.querySelectorAll(".seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.omrEngine = btn.dataset.engine;
+    dom.omrSegmented.querySelectorAll(".seg-btn").forEach((b) => {
+      b.classList.toggle("active", b === btn);
+    });
+  });
+});
+
+dom.btnCancelProcess.addEventListener("click", () => {
+  if (state.uploadAbort) {
+    state.uploadAbort.abort();
+    state.uploadAbort = null;
+  }
+});
+
+dom.btnProcessScore.addEventListener("click", async () => {
+  if (!state.queuedFiles.length) return;
+
+  // Purge any previous score state before processing new sheet
+  const prevId = state.session?.sessionId || "";
+  await clearActiveScore({ deleteBackend: false });
+
+  const formData = new FormData();
+  state.queuedFiles.forEach((f) => formData.append("files", f));
+  formData.append("omr_engine", state.omrEngine);
+  formData.append("fix_lh_octave", String(dom.chkFixLh.checked));
+  if (prevId) {
+    formData.append("previous_session_id", prevId);
+  }
+
+  const directXml = isDirectMusicXMLQueue(state.queuedFiles);
+  const imgCount = state.queuedFiles.length;
+  dom.uploadLoadingText.textContent = directXml
+    ? "Đang đọc file MusicXML..."
+    : imgCount > 1
+      ? `Đang chuẩn bị đọc trang 1/${imgCount}...`
+      : "Đang khởi tạo bộ nhận diện OMR...";
+  dom.uploadLoadingStep.textContent = !directXml && imgCount > 1 ? `0/${imgCount}` : "";
+  dom.uploadProgressFill.style.width = "6%";
+
+  dom.uploadError.classList.add("hidden");
+  dom.btnProcessScore.classList.add("hidden");
+  dom.uploadLoading.classList.remove("hidden");
+
+  const controller = new AbortController();
+  state.uploadAbort = controller;
+
+  try {
+    const res = await fetch("/api/score/process", {
+      method: "POST",
+      headers: { Accept: "application/x-ndjson" },
+      body: formData,
+      signal: controller.signal,
+    });
+
+    if (!res.ok || !res.body) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `Lỗi xử lý (${res.status})`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finalPayload = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        const evt = JSON.parse(trimmed);
+        if (evt.type === "progress") {
+          if (evt.message) dom.uploadLoadingText.textContent = evt.message;
+          if (evt.total && evt.total > 1 && evt.current > 0) {
+            dom.uploadLoadingStep.textContent = `${evt.current}/${evt.total}`;
+          } else {
+            dom.uploadLoadingStep.textContent = "";
+          }
+          if (typeof evt.percent === "number") {
+            dom.uploadProgressFill.style.width = `${Math.min(Math.max(evt.percent, 5), 98)}%`;
+          }
+        } else if (evt.type === "error") {
+          throw new Error(evt.detail || "Không thể xử lý bản nhạc.");
+        } else if (evt.type === "result") {
+          finalPayload = evt.data;
+        }
+      }
+    }
+
+    if (!finalPayload) {
+      throw new Error("Không nhận được kết quả từ máy chủ.");
+    }
+
+    dom.uploadProgressFill.style.width = "100%";
+    state.queuedFiles = [];
+    dom.fileInput.value = "";
+    renderQueuedFiles();
+    activateScoreSession(finalPayload);
+  } catch (err) {
+    if (err.name !== "AbortError") {
+      showUploadError(err.message || "Không thể xử lý bản nhạc.");
+    }
+  } finally {
+    state.uploadAbort = null;
+    dom.uploadLoading.classList.add("hidden");
+    dom.btnProcessScore.classList.remove("hidden");
+    dom.btnProcessScore.disabled = state.queuedFiles.length === 0;
+  }
+});
+
+/* --------------------------------------------------------------------------
+   Render Active Studio Session
+   -------------------------------------------------------------------------- */
+function activateScoreSession(payload) {
+  state.session = {
+    sessionId: payload.session_id,
+    filename: payload.filename,
+    musicxmlName: payload.musicxml_name,
+    omrEngine: payload.omr_engine,
+    rollData: payload.roll_data,
+    analysis: payload.analysis,
+    ragReady: payload.rag_ready,
+    ragError: payload.rag_error,
+  };
+  state.chatHistory = [];
+
+  // Topbar pill & actions
+  dom.scoreName.textContent = state.session.filename;
+  dom.scoreEngine.textContent = state.session.omrEngine;
+  dom.scorePill.classList.remove("hidden");
+  dom.btnNewUpload.classList.remove("hidden");
+  dom.btnDownloadXml.href = `/api/score/${encodeURIComponent(state.session.sessionId)}/musicxml`;
+  dom.btnDownloadXml.setAttribute("download", state.session.musicxmlName);
+  dom.btnDownloadXml.classList.remove("hidden");
+
+  // Switch Stage view
+  dom.uploadView.classList.add("hidden");
+  dom.studioView.classList.remove("hidden");
+
+  const warnings = payload.warnings || [];
+  if (warnings.length) {
+    dom.studioWarnings.textContent = warnings.join(" ");
+    dom.studioWarnings.classList.remove("hidden");
+  } else {
+    dom.studioWarnings.classList.add("hidden");
+  }
+
+  // Summary Metrics
+  const m = state.session.analysis?.metrics || {};
+  const overall = Number(m.overall ?? 0);
+  const level = overall <= 3 ? "Cơ bản" : overall <= 6 ? "Trung bình" : "Nâng cao";
+  dom.metricDifficulty.textContent = `${overall}/10`;
+  dom.metricLevel.textContent = level;
+  dom.metricKey.textContent = m.key || "—";
+  dom.metricTime.textContent = m.time_signature || state.session.rollData?.time_signature || "4/4";
+  dom.metricMeasures.textContent = String(m.total_measures ?? 0);
+  dom.metricNotes.textContent = String(state.session.rollData?.notes?.length ?? 0);
+
+  // Piano Roll setup
+  const roll = state.session.rollData || { notes: [], tempo_bpm: 120, total_beats: 32 };
+  dom.rollBpm.value = roll.tempo_bpm || 120;
+  dom.rollScrubber.max = Math.max(Number(roll.total_beats) || 16, 4);
+  dom.rollScrubber.value = -2;
+  requestAnimationFrame(() => pianoRoll.loadScore(roll));
+
+  // Populate Practice Measure selector
+  populateMeasureSelect(roll.notes || [], m.total_measures || 1);
+
+  // Side Panel — Analysis
+  renderAnalysisPanel(state.session.analysis);
+
+  // Side Panel — Chat
+  dom.chatEmptyScore.classList.add("hidden");
+  dom.chatActiveWrap.classList.remove("hidden");
+  resetChatThreadUI();
+  if (!state.session.ragReady) {
+    dom.chatRagWarning.textContent = `Gia sư AI chưa sẵn sàng: ${state.session.ragError || "Kiểm tra Ollama / Embeddings."}`;
+    dom.chatRagWarning.classList.remove("hidden");
+  } else {
+    dom.chatRagWarning.classList.add("hidden");
+  }
+}
+
+function populateMeasureSelect(notes, totalMeasures) {
+  dom.measureSelect.innerHTML = `<option value="auto">Tự dò ô nhịp (DTW)</option>`;
+  const measureNums = Array.from(new Set(notes.map((n) => n.measure))).sort((a, b) => a - b);
+  const list = measureNums.length
+    ? measureNums
+    : Array.from({ length: Math.max(totalMeasures, 1) }, (_, i) => i + 1);
+
+  for (const num of list) {
+    const opt = document.createElement("option");
+    opt.value = String(num);
+    opt.textContent = `Ô nhịp ${num}`;
+    dom.measureSelect.appendChild(opt);
+  }
+}
+
+function renderAnalysisPanel(analysis) {
+  dom.analysisEmptyScore.classList.add("hidden");
+  dom.analysisActiveWrap.classList.remove("hidden");
+
+  const metrics = analysis?.metrics || {};
+  const labels = [
+    ["key_complexity", "Hóa biểu (Key)"],
+    ["rhythmic_complexity", "Tiết tấu (Rhythm)"],
+    ["chord_density", "Mật độ hợp âm"],
+    ["hand_span", "Độ giãn tay"],
+    ["note_density", "Mật độ nốt"],
+    ["range", "Âm vực (Range)"],
+  ];
+
+  dom.breakdownList.innerHTML = "";
+  for (const [key, label] of labels) {
+    const val = Number(metrics[key] ?? 0);
+    const pct = Math.min(Math.max(val * 10, 0), 100);
+    const row = document.createElement("div");
+    row.className = "breakdown-item";
+    row.innerHTML = `
+      <div class="breakdown-row">
+        <span>${escapeHtml(label)}</span>
+        <span class="tabular">${val}/10</span>
+      </div>
+      <div class="breakdown-bar"><div class="breakdown-fill" style="width:${pct}%"></div></div>
+    `;
+    dom.breakdownList.appendChild(row);
+  }
+
+  dom.hardestList.innerHTML = "";
+  const hardest = analysis?.hardest_measures || [];
+  for (const item of hardest) {
+    const li = document.createElement("li");
+    li.className = "hardest-item";
+    li.innerHTML = `
+      <div class="hardest-head">
+        <span>Ô nhịp ${escapeHtml(String(item.measure))} · ${escapeHtml(item.part || "")}</span>
+        <span class="tabular">Điểm ${escapeHtml(String(item.difficulty))}</span>
+      </div>
+      <div class="hardest-reasons">${escapeHtml((item.reasons || []).join(", "))}</div>
+    `;
+    li.addEventListener("click", () => {
+      pianoRoll.seekToMeasure(item.measure);
+    });
+    dom.hardestList.appendChild(li);
+  }
+
+  dom.practicePlanContent.innerHTML = renderSimpleMarkdown(analysis?.practice_plan || "");
+}
+
+/* --------------------------------------------------------------------------
+   Piano Roll Transport Bindings
+   -------------------------------------------------------------------------- */
+dom.btnRollPlay.addEventListener("click", () => pianoRoll.togglePlay());
+dom.btnRollReset.addEventListener("click", () => pianoRoll.reset());
+
+dom.rollScrubber.addEventListener("input", (e) => {
+  pianoRoll.seekToBeat(parseFloat(e.target.value));
+});
+
+dom.rollBpm.addEventListener("change", (e) => {
+  e.target.value = pianoRoll.setBpm(e.target.value);
+});
+
+/* --------------------------------------------------------------------------
+   Practice Mode (Browser MediaRecorder + File Upload)
+   -------------------------------------------------------------------------- */
+function stopMicRecordingIfActive() {
+  if (state.recordTimerId) {
+    clearInterval(state.recordTimerId);
+    state.recordTimerId = null;
+  }
+  if (state.mediaRecorder && state.mediaRecorder.state !== "inactive") {
+    try {
+      state.mediaRecorder.stop();
+    } catch (_) {}
+  }
+  dom.btnRecordMic.classList.remove("recording");
+  dom.recordLabel.textContent = "Thu âm Mic";
+}
+
+dom.btnRecordMic.addEventListener("click", async () => {
+  if (!state.session) return;
+
+  if (state.mediaRecorder && state.mediaRecorder.state === "recording") {
+    state.mediaRecorder.stop();
+    return;
+  }
+
+  if (!navigator.mediaDevices?.getUserMedia) {
+    showPracticeError("Trình duyệt không hỗ trợ thu âm Microphone.");
+    return;
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    state.recordedChunks = [];
+    const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+      ? "audio/webm;codecs=opus"
+      : "";
+    const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    state.mediaRecorder = recorder;
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) state.recordedChunks.push(ev.data);
+    };
+
+    recorder.onstop = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      if (state.recordTimerId) {
+        clearInterval(state.recordTimerId);
+        state.recordTimerId = null;
+      }
+      dom.btnRecordMic.classList.remove("recording");
+      dom.recordLabel.textContent = "Thu âm Mic";
+
+      if (state.recordedChunks.length && state.session) {
+        const blob = new Blob(state.recordedChunks, { type: recorder.mimeType || "audio/webm" });
+        const ext = (recorder.mimeType || "").includes("ogg") ? "ogg" : "webm";
+        const file = new File([blob], `mic_recording.${ext}`, { type: blob.type });
+        submitPracticeAudio(file);
+      }
+    };
+
+    recorder.start();
+    state.recordSeconds = 0;
+    dom.btnRecordMic.classList.add("recording");
+    dom.recordLabel.textContent = "Dừng · 00:00";
+    state.recordTimerId = setInterval(() => {
+      state.recordSeconds += 1;
+      const mm = String(Math.floor(state.recordSeconds / 60)).padStart(2, "0");
+      const ss = String(state.recordSeconds % 60).padStart(2, "0");
+      dom.recordLabel.textContent = `Dừng · ${mm}:${ss}`;
+    }, 1000);
+  } catch (err) {
+    showPracticeError(`Không thể truy cập Microphone: ${err.message}`);
+  }
+});
+
+dom.btnUploadPractice.addEventListener("click", () => dom.practiceFileInput.click());
+dom.practiceFileInput.addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  if (file) {
+    submitPracticeAudio(file);
+    e.target.value = "";
+  }
+});
+
+function showPracticeError(msg) {
+  dom.practiceError.textContent = msg;
+  dom.practiceError.classList.remove("hidden");
+}
+
+async function submitPracticeAudio(file) {
+  if (!state.session) return;
+
+  dom.practiceError.classList.add("hidden");
+  dom.practiceLoading.classList.remove("hidden");
+  dom.btnRecordMic.disabled = true;
+  dom.btnUploadPractice.disabled = true;
+
+  const formData = new FormData();
+  formData.append("session_id", state.session.sessionId);
+  formData.append("target_measure", dom.measureSelect.value || "auto");
+  formData.append("audio", file);
+
+  try {
+    const res = await fetch("/api/practice/evaluate", {
+      method: "POST",
+      body: formData,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Lỗi chấm điểm (${res.status})`);
+    }
+    renderPracticeResult(data);
+  } catch (err) {
+    showPracticeError(err.message || "Không thể phân tích file âm thanh.");
+  } finally {
+    dom.practiceLoading.classList.add("hidden");
+    dom.btnRecordMic.disabled = false;
+    dom.btnUploadPractice.disabled = false;
+  }
+}
+
+function renderNoteChips(container, items, emptyText = "—") {
+  container.innerHTML = "";
+  if (!items || !items.length) {
+    const span = document.createElement("span");
+    span.className = "muted-note";
+    span.textContent = emptyText;
+    container.appendChild(span);
+    return;
+  }
+  for (const item of items) {
+    const chip = document.createElement("span");
+    chip.className = "note-chip";
+    chip.textContent = item.note;
+    chip.title = `MIDI ${item.midi}`;
+    container.appendChild(chip);
+  }
+}
+
+function renderPracticeResult(result) {
+  state.lastPracticeMeasure = result.target_measure;
+  dom.resMeasureNum.textContent = String(result.target_measure);
+  dom.resModeTag.textContent = result.auto_detected
+    ? `(Tự dò bằng DTW · tách được ${result.detected_count} nốt)`
+    : `(Ô nhịp cố định · tách được ${result.detected_count} nốt)`;
+
+  dom.resCorrectCount.textContent = String(result.correct?.length ?? 0);
+  dom.resMissingCount.textContent = String(result.missing?.length ?? 0);
+  dom.resExtraCount.textContent = String(result.extra?.length ?? 0);
+
+  renderNoteChips(dom.resCorrectNotes, result.correct, "Không có");
+  renderNoteChips(dom.resMissingNotes, result.missing, "Không thiếu");
+  renderNoteChips(dom.resExtraNotes, result.extra, "Không dư");
+
+  dom.practiceResult.classList.remove("hidden");
+
+  // Seek Piano Roll to detected measure & highlight keys on keyboard
+  pianoRoll.seekToMeasure(result.target_measure);
+  pianoRoll.setPracticeHighlight({
+    correct: result.correct || [],
+    missing: result.missing || [],
+    extra: result.extra || [],
+  });
+}
+
+dom.btnJumpDetected.addEventListener("click", () => {
+  pianoRoll.seekToMeasure(state.lastPracticeMeasure);
+});
+
+dom.btnClosePracticeRes.addEventListener("click", () => {
+  dom.practiceResult.classList.add("hidden");
+  pianoRoll.clearPracticeHighlight();
+});
+
+/* --------------------------------------------------------------------------
+   RAG Tutor Chat
+   -------------------------------------------------------------------------- */
+function resetChatThreadUI() {
+  Array.from(dom.chatMessages.querySelectorAll(".msg")).forEach((n) => n.remove());
+  dom.chatSuggestions.classList.remove("hidden");
+}
+
+function appendChatMessage(role, content) {
+  dom.chatSuggestions.classList.add("hidden");
+  const div = document.createElement("div");
+  div.className = `msg msg-${role}`;
+  if (role === "assistant") {
+    div.innerHTML = renderSimpleMarkdown(content);
+  } else {
+    div.textContent = content;
+  }
+  dom.chatMessages.appendChild(div);
+  dom.chatMessages.scrollTop = dom.chatMessages.scrollHeight;
+  return div;
+}
+
+async function sendChatQuestion(questionText) {
+  const q = (questionText || "").trim();
+  if (!q || !state.session) return;
+
+  dom.chatInput.value = "";
+  appendChatMessage("user", q);
+  const pendingNode = appendChatMessage("assistant", "");
+  pendingNode.classList.add("msg-streaming");
+  pendingNode.innerHTML = `<span class="muted-note">Đang suy nghĩ</span><span class="streaming-cursor"></span>`;
+  dom.btnSendChat.disabled = true;
+
+  let fullAnswer = "";
+
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/x-ndjson",
+      },
+      body: JSON.stringify({
+        session_id: state.session.sessionId,
+        message: q,
+        history: state.chatHistory,
+      }),
+    });
+
+    if (!res.ok || !res.body) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `Lỗi (${res.status})`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        const evt = JSON.parse(trimmed);
+        if (evt.type === "token" && evt.delta) {
+          fullAnswer += evt.delta;
+          pendingNode.innerHTML =
+            renderSimpleMarkdown(fullAnswer) + `<span class="streaming-cursor"></span>`;
+          dom.chatMessages.scrollTop = dom.chatMessages.scrollHeight;
+        } else if (evt.type === "error") {
+          throw new Error(evt.detail || "Không thể kết nối tới Gia sư AI.");
+        } else if (evt.type === "done" && typeof evt.answer === "string") {
+          fullAnswer = evt.answer;
+        }
+      }
+    }
+
+    pendingNode.classList.remove("msg-streaming");
+    pendingNode.innerHTML = renderSimpleMarkdown(fullAnswer || "(Không có phản hồi)");
+    state.chatHistory.push(
+      { role: "user", content: q },
+      { role: "assistant", content: fullAnswer }
+    );
+  } catch (err) {
+    pendingNode.classList.remove("msg-streaming");
+    if (fullAnswer) {
+      pendingNode.innerHTML =
+        renderSimpleMarkdown(fullAnswer) +
+        `<p class="muted-note">(${escapeHtml(err.message || "Luồng phản hồi bị gián đoạn")})</p>`;
+    } else {
+      pendingNode.textContent = err.message || "Không thể kết nối tới Gia sư AI.";
+    }
+  } finally {
+    dom.btnSendChat.disabled = false;
+    dom.chatMessages.scrollTop = dom.chatMessages.scrollHeight;
+  }
+}
+
+dom.chatForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  sendChatQuestion(dom.chatInput.value);
+});
+
+dom.chatInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendChatQuestion(dom.chatInput.value);
+  }
+});
+
+dom.chatSuggestions.querySelectorAll(".suggestion-chip").forEach((chip) => {
+  chip.addEventListener("click", () => sendChatQuestion(chip.dataset.prompt));
+});
+
+dom.btnClearChat.addEventListener("click", () => {
+  state.chatHistory = [];
+  resetChatThreadUI();
+});
+
+/* --------------------------------------------------------------------------
+   Pipeline Models Modal
+   -------------------------------------------------------------------------- */
+dom.btnModelsModal.addEventListener("click", async () => {
+  dom.modelsModal.classList.remove("hidden");
+  dom.modelsTableBody.innerHTML = `<tr><td colspan="4" class="muted-note">Đang tải danh sách model...</td></tr>`;
+  try {
+    const res = await fetch("/api/models");
+    const data = await res.json();
+    const models = data.models || [];
+    dom.modelsTableBody.innerHTML = models
+      .map(
+        (m) => `
+        <tr>
+          <td><strong>${escapeHtml(m.stage)}</strong><div class="muted-note">${escapeHtml(m.kind)}</div></td>
+          <td>${escapeHtml(m.name)}</td>
+          <td><code>${escapeHtml(m.runtime)}</code><div class="muted-note">${escapeHtml(m.notes)}</div></td>
+          <td><code>${escapeHtml(m.module)}</code></td>
+        </tr>`
+      )
+      .join("");
+  } catch (_) {
+    dom.modelsTableBody.innerHTML = `<tr><td colspan="4">Không thể tải thông tin model.</td></tr>`;
+  }
+});
+
+dom.btnCloseModels.addEventListener("click", () => dom.modelsModal.classList.add("hidden"));
+dom.modelsModal.addEventListener("click", (e) => {
+  if (e.target === dom.modelsModal) dom.modelsModal.classList.add("hidden");
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") dom.modelsModal.classList.add("hidden");
+});
+
+/* --------------------------------------------------------------------------
+   Safe Minimal Markdown & HTML Escaping Helpers
+   -------------------------------------------------------------------------- */
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderSimpleMarkdown(text) {
+  const lines = escapeHtml(text).split(/\r?\n/);
+  const html = [];
+  let listTag = null;
+
+  const closeList = () => {
+    if (listTag) {
+      html.push(`</${listTag}>`);
+      listTag = null;
+    }
+  };
+
+  for (const raw of lines) {
+    const line = raw
+      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+
+    if (/^\s*#{1,4}\s+/.test(line)) {
+      closeList();
+      html.push(`<h4>${line.replace(/^\s*#{1,4}\s+/, "")}</h4>`);
+    } else if (/^\s*[-*]\s+/.test(line)) {
+      if (listTag !== "ul") {
+        closeList();
+        html.push("<ul>");
+        listTag = "ul";
+      }
+      html.push(`<li>${line.replace(/^\s*[-*]\s+/, "")}</li>`);
+    } else if (/^\s*\d+\.\s+/.test(line)) {
+      if (listTag !== "ol") {
+        closeList();
+        html.push("<ol>");
+        listTag = "ol";
+      }
+      html.push(`<li>${line.replace(/^\s*\d+\.\s+/, "")}</li>`);
+    } else {
+      closeList();
+      if (line.trim()) {
+        html.push(`<p>${line}</p>`);
+      }
+    }
+  }
+  closeList();
+  return html.join("");
+}

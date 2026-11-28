@@ -1,16 +1,24 @@
-# App framework
-streamlit==1.36.0
+# Web API & Server
+fastapi>=0.111.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
 
-# Phase 1: RAG & Parsing
-music21==9.1.0        # For parsing MusicXML
-qdrant-client==1.9.0  # Vector database client
-langchain==0.2.6      # LLM orchestration
+# Phase 1: RAG & Score Parsing
+music21==9.1.0
+qdrant-client==1.9.0
+langchain==0.2.6
 langchain-community==0.2.6
-sentence-transformers==3.0.1 # Local embeddings
+sentence-transformers==3.0.1
 
+# Phase 2: OMR & Image/PDF Processing
+Pillow>=10.0.0
+pdf2image>=1.17.0
+opencv-python<5.0.0
 
-# Phase 3: Audio (Future)
+# Phase 3: Acoustic Pitch Tracking & Alignment
+basic-pitch>=0.3.0
 librosa==0.10.2
+soundfile>=0.12.1
+pydub>=0.25.1
 numpy<2.0.0
 scipy==1.13.1
-opencv-python<5.0.0

@@ -14,7 +14,7 @@ Sources: [`../../README.md`](../../README.md), [`../../src/rag/embeddings.py`](.
 
 ## Decision
 
-1. Build the application as a single local Streamlit web app (`src/app/main.py`) backed strictly by local open-source models:
+1. Build the application as a local web workspace (`src/app/main.py` FastAPI server + `src/ui/` static frontend, see Decision `0004`) backed strictly by local open-source models:
    - Score parsing: `music21`
    - Embeddings: HuggingFace `all-MiniLM-L6-v2`
    - Vector store: `Qdrant` running in `:memory:` mode recreated per score upload (`src/rag/embeddings.py:19-25`)

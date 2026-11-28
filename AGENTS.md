@@ -32,8 +32,8 @@ and behavior-level proof; do not create parallel control-plane state.
 
 ## Piano AI — Repository Context
 
-- **Navigation Map:** Start at `docs/README.md` for architecture, product docs, decisions, and active plans.
-- **Operations & Environments:** Read `docs/runbook.md` before running commands. This Windows workspace uses two separate Conda environments (`project` for the Streamlit app, RAG, and audio; `oemer_env` isolated for Oemer ONNX/CuDNN inference) plus local binaries (`Audiveris`, `Ollama`). Do not merge `oemer_env` packages into `project`.
+- **Navigation Map:** Start at `docs/README.md` for architecture, product docs, model registry (`docs/models.md`), decisions, and active plans.
+- **Operations & Environments:** Read `docs/runbook.md` before running commands. This Windows workspace uses two separate Conda environments (`project` for the FastAPI web app, RAG, and audio; `oemer_env` isolated for Oemer ONNX/CuDNN inference) plus local binaries (`Audiveris`, `Ollama`). Do not merge `oemer_env` packages into `project`.
 - **Active Work:** Check `docs/plans/active/phase3-pitch-tracking-and-stabilization.md` before starting multi-step feature or bugfix work, and update its progress/decisions before handing off to another coding tool.
 - **Technical Guardrails (from `docs/decisions/`):**
   - Keep everything local-first and acoustic-only (no external paid LLM APIs, no MIDI hardware requirement).

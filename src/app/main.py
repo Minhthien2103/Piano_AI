@@ -1,488 +1,729 @@
-import streamlit as st
-import tempfile
+"""
+FastAPI backend for Piano AI Studio.
+Serves the minimalist HTML/CSS/JS workspace and exposes score, practice, and RAG endpoints.
+"""
+
+from dataclasses import dataclass, field
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
+import argparse
+import asyncio
+import io
+import json
 import os
 import sys
+import tempfile
+import threading
+import uuid
+from typing import Any, Callable
 
-# Forcefully remove legacy keras flag if it's lingering in the environment
+# Forcefully remove legacy keras flag if lingering in environment
 os.environ.pop("TF_USE_LEGACY_KERAS", None)
 
-import streamlit.components.v1 as components
+# Ensure project root is importable regardless of working directory
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
-# Add project root to Python path
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
-from src.parser.mxml_parser import MusicXMLParser
-from src.rag.embeddings import DocumentEmbedder
-from src.rag.chatbot import MusicTutorChatbot
-from src.omr.audiveris_runner import AudiverisRunner
-from src.analyzer.difficulty_scorer import DifficultyScorer
-from src.analyzer.practice_advisor import PracticeAdvisor
-from src.ui.piano_roll_renderer import render_piano_roll
+from src.config import (
+    EMBEDDING_DEVICE,
+    OLLAMA_MODEL_NAME,
+    RAW_MUSICXML_DIR,
+    SLM_PRESETS,
+    get_pipeline_models_metadata,
+    resolve_slm_model,
+)
 
-def display_score_analysis(file_path: str):
-    """Compute difficulty scores, practice plan, and hardest measures. Store in session state."""
+UI_DIR = os.path.join(PROJECT_ROOT, "src", "ui")
+
+app = FastAPI(title="Piano AI Studio", version="2.0.0")
+
+
+@app.middleware("http")
+async def _disable_static_cache(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
+
+
+app.mount("/static", StaticFiles(directory=UI_DIR), name="static")
+
+PITCH_NAMES_ASCII = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+MAX_ACTIVE_SESSIONS = 6
+
+
+@dataclass
+class UploadedPart:
+    filename: str
+    content: bytes
+
+
+@dataclass
+class ScoreSession:
+    session_id: str
+    filename: str
+    musicxml_path: str
+    musicxml_name: str
+    omr_engine: str
+    roll_data: dict[str, Any]
+    analysis: dict[str, Any]
+    qa_chain: Any = None
+    rag_ready: bool = False
+    rag_error: str | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+_SESSIONS: dict[str, ScoreSession] = {}
+_EMBEDDER_SINGLETON: Any = None
+_CHATBOT_SINGLETON: Any = None
+_TRACKER_SINGLETON: Any = None
+_RUNTIME_SLM_MODEL: str = OLLAMA_MODEL_NAME
+_RUNTIME_EMBED_DEVICE: str = EMBEDDING_DEVICE
+
+
+def _get_embedder():
+    global _EMBEDDER_SINGLETON
+    if _EMBEDDER_SINGLETON is None:
+        from src.rag.embeddings import DocumentEmbedder
+        _EMBEDDER_SINGLETON = DocumentEmbedder(device=_RUNTIME_EMBED_DEVICE)
+    return _EMBEDDER_SINGLETON
+
+
+def _get_chatbot():
+    global _CHATBOT_SINGLETON
+    if _CHATBOT_SINGLETON is None:
+        from src.rag.chatbot import MusicTutorChatbot
+        _CHATBOT_SINGLETON = MusicTutorChatbot(model_name=_RUNTIME_SLM_MODEL)
+    return _CHATBOT_SINGLETON
+
+
+def _get_pitch_tracker():
+    global _TRACKER_SINGLETON
+    if _TRACKER_SINGLETON is None:
+        from src.audio.pitch_tracker import PitchTracker
+        _TRACKER_SINGLETON = PitchTracker()
+    return _TRACKER_SINGLETON
+
+
+def midi_to_ascii_note(midi_num: int) -> str:
+    """Deterministic ASCII note name (e.g. 60 -> C4, 61 -> C#4) without Unicode sharps."""
+    octave = (midi_num // 12) - 1
+    pc = PITCH_NAMES_ASCII[midi_num % 12]
+    return f"{pc}{octave}"
+
+
+def format_music21_note_display(raw_name: str, midi_num: int) -> str:
+    """Normalize music21 flat notation (e.g. 'B-3' -> 'Bb3') for clean UI display."""
+    if not raw_name:
+        return midi_to_ascii_note(midi_num)
+    # music21 uses '-' for flat before the octave digit (e.g. E-4, B--4)
+    prefix = raw_name[:-1] if raw_name[-1].isdigit() else raw_name
+    suffix = raw_name[-1] if raw_name[-1].isdigit() else ""
+    return prefix.replace("-", "b") + suffix
+
+
+async def parse_multipart_request(request: Request) -> tuple[dict[str, str], dict[str, list[UploadedPart]]]:
+    """
+    Parse multipart/form-data using python-multipart when installed,
+    falling back to stdlib email.parser.BytesParser so uploads work without extra binary wheels.
+    """
+    content_type = request.headers.get("content-type", "")
+    if "multipart/form-data" not in content_type.lower():
+        raise HTTPException(status_code=400, detail="Expected multipart/form-data request.")
+
+    try:
+        import multipart  # noqa: F401
+        form = await request.form()
+        fields: dict[str, str] = {}
+        files: dict[str, list[UploadedPart]] = {}
+        for key, value in form.multi_items():
+            if hasattr(value, "filename") and value.filename is not None:
+                data = await value.read()
+                files.setdefault(key, []).append(UploadedPart(filename=value.filename, content=data))
+            else:
+                fields[key] = str(value)
+        return fields, files
+    except ImportError:
+        body = await request.body()
+        raw_msg = (
+            f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + body
+        )
+        msg = BytesParser(policy=email_default_policy).parsebytes(raw_msg)
+        if not msg.is_multipart():
+            raise HTTPException(status_code=400, detail="Malformed multipart payload.")
+
+        fields = {}
+        files = {}
+        for part in msg.iter_parts():
+            name = part.get_param("name", header="content-disposition")
+            if not name:
+                continue
+            filename = part.get_filename()
+            payload = part.get_payload(decode=True) or b""
+            if filename is not None:
+                files.setdefault(name, []).append(UploadedPart(filename=filename, content=payload))
+            else:
+                charset = part.get_content_charset() or "utf-8"
+                fields[name] = payload.decode(charset, errors="replace")
+        return fields, files
+
+
+def _store_session(session: ScoreSession) -> None:
+    while len(_SESSIONS) >= MAX_ACTIVE_SESSIONS:
+        oldest_key = next(iter(_SESSIONS))
+        _SESSIONS.pop(oldest_key, None)
+    _SESSIONS[session.session_id] = session
+
+
+def _process_score_sync(
+    uploaded_files: list[UploadedPart],
+    omr_engine: str,
+    fix_lh_octave: bool,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> ScoreSession:
+    from PIL import Image, ImageEnhance
+    from src.parser.mxml_parser import MusicXMLParser
+    from src.analyzer.difficulty_scorer import DifficultyScorer
+    from src.analyzer.practice_advisor import PracticeAdvisor
+    from src.omr.audiveris_runner import AudiverisRunner
+
+    def _emit(current: int, total: int, message: str, percent: int) -> None:
+        if progress_cb is not None:
+            progress_cb(
+                {
+                    "type": "progress",
+                    "current": current,
+                    "total": total,
+                    "percent": percent,
+                    "message": message,
+                }
+            )
+
+    first_name = os.path.basename(uploaded_files[0].filename)
+    base_name = os.path.splitext(first_name)[0]
+    out_dir = os.path.abspath(os.path.join(PROJECT_ROOT, RAW_MUSICXML_DIR))
+    os.makedirs(out_dir, exist_ok=True)
+
+    used_engine = "musicxml"
+    warnings: list[str] = []
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        # Case 1: Pre-existing MusicXML / MXL
+        if len(uploaded_files) == 1 and first_name.lower().endswith((".xml", ".musicxml", ".mxl")):
+            _emit(1, 1, "Đang đọc file MusicXML...", 30)
+            musicxml_path = os.path.join(out_dir, first_name)
+            with open(musicxml_path, "wb") as f:
+                f.write(uploaded_files[0].content)
+
+        # Case 2: Single PDF
+        elif len(uploaded_files) == 1 and first_name.lower().endswith(".pdf"):
+            input_path = os.path.join(tmp_dir, first_name)
+            with open(input_path, "wb") as f:
+                f.write(uploaded_files[0].content)
+
+            if omr_engine == "oemer":
+                used_engine = "oemer"
+                from pdf2image import convert_from_path
+                from src.omr.oemer_runner import OemerRunner
+
+                _emit(0, 1, "Đang tách các trang PDF...", 8)
+                pages = convert_from_path(input_path, dpi=200)
+                saved_paths = []
+                for idx, page in enumerate(pages):
+                    p = os.path.join(tmp_dir, f"{base_name}_page{idx + 1}.png")
+                    page.save(p, format="PNG")
+                    saved_paths.append(p)
+
+                def _on_oemer_page(cur: int, tot: int) -> None:
+                    pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
+                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (Oemer Pro)...", pct)
+
+                musicxml_path, warnings = OemerRunner(output_dir=out_dir).process_images(
+                    saved_paths,
+                    base_name,
+                    on_progress=_on_oemer_page,
+                    return_warnings=True,
+                )
+            else:
+                used_engine = "audiveris"
+                _emit(1, 1, "Đang khởi chạy Audiveris trên PDF...", 10)
+
+                def _on_aud_pdf_page(cur: int, tot: int) -> None:
+                    pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
+                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (Audiveris)...", pct)
+
+                musicxml_path = AudiverisRunner(output_dir=out_dir).process_image(
+                    input_path, on_progress=_on_aud_pdf_page
+                )
+
+        # Case 3: Single or multi-page images (processed page-by-page for both engines)
+        else:
+            raw_images = [f for f in uploaded_files if not f.filename.lower().endswith(".pdf")]
+            if not raw_images:
+                raise ValueError("No valid sheet music image or PDF files found in upload.")
+
+            total_imgs = len(raw_images)
+            _emit(0, total_imgs, f"Đang chuẩn bị {total_imgs} trang ảnh...", 8)
+
+            if omr_engine == "oemer":
+                used_engine = "oemer"
+                from src.omr.oemer_runner import OemerRunner
+
+                saved_paths = []
+                for i, f in enumerate(raw_images, start=1):
+                    img = Image.open(io.BytesIO(f.content)).convert("RGB")
+                    p = os.path.join(tmp_dir, f"{base_name}_p{i}.png")
+                    img.save(p, format="PNG")
+                    saved_paths.append(p)
+
+                def _on_oemer_img_page(cur: int, tot: int) -> None:
+                    pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
+                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (Oemer Pro)...", pct)
+
+                musicxml_path, warnings = OemerRunner(output_dir=out_dir).process_images(
+                    saved_paths,
+                    base_name,
+                    on_progress=_on_oemer_img_page,
+                    return_warnings=True,
+                )
+            else:
+                used_engine = "audiveris"
+                saved_paths = []
+                for i, f in enumerate(raw_images, start=1):
+                    img = Image.open(io.BytesIO(f.content)).convert("RGB")
+                    img = ImageEnhance.Contrast(img).enhance(1.2)
+                    img = ImageEnhance.Sharpness(img).enhance(1.2)
+
+                    pixels = img.width * img.height
+                    if pixels > 18_000_000:
+                        scale = (18_000_000 / pixels) ** 0.5
+                        img = img.resize(
+                            (int(img.width * scale), int(img.height * scale)),
+                            Image.Resampling.LANCZOS,
+                        )
+                    elif pixels < 4_000_000:
+                        scale = (8_000_000 / pixels) ** 0.5
+                        img = img.resize(
+                            (int(img.width * scale), int(img.height * scale)),
+                            Image.Resampling.LANCZOS,
+                        )
+
+                    p = os.path.join(tmp_dir, f"{base_name}_p{i}.png")
+                    img.save(p, format="PNG", dpi=(300, 300))
+                    saved_paths.append(p)
+
+                def _on_aud_img_page(cur: int, tot: int) -> None:
+                    pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
+                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (Audiveris)...", pct)
+
+                musicxml_path, warnings = AudiverisRunner(output_dir=out_dir).process_images(
+                    saved_paths,
+                    base_name,
+                    on_progress=_on_aud_img_page,
+                    return_warnings=True,
+                )
+
+    _emit(1, 1, "Đang phân tích độ khó & dựng Piano Roll...", 88)
+
+    # Parse MusicXML ONCE and reuse across Piano Roll, Analyzer, and RAG
+    parser = MusicXMLParser()
+    parsed_score = parser.parse_score(musicxml_path)
+    roll_data = parser.parse_to_roll(
+        musicxml_path,
+        fix_omr_lh_octave=fix_lh_octave,
+        score=parsed_score,
+    )
+
     scorer = DifficultyScorer()
     advisor = PracticeAdvisor()
-    
-    metrics = scorer.analyze(file_path)
-    hardest = advisor.get_hardest_measures(file_path)
-    plan = advisor.generate_practice_plan(file_path, metrics)
-    
-    st.session_state.score_metrics = metrics
-    st.session_state.score_hardest = hardest
-    st.session_state.score_plan = plan
-    st.session_state.score_file_path = file_path  # Kept for Phase 3 cross-phase comparison
+    metrics = scorer.analyze(musicxml_path, score=parsed_score)
+    hardest = advisor.get_hardest_measures(musicxml_path, score=parsed_score)
+    plan = advisor.generate_practice_plan(
+        musicxml_path,
+        metrics,
+        score=parsed_score,
+        hardest=hardest,
+    )
+    analysis_payload = {
+        "metrics": metrics,
+        "hardest_measures": hardest,
+        "practice_plan": plan,
+    }
 
-def render_score_analysis():
-    """Render the score analysis UI from session state (no file access needed)."""
-    if "score_metrics" not in st.session_state:
-        return
-    
-    metrics = st.session_state.score_metrics
-    overall = metrics["overall"]
-    
-    # Color badge based on difficulty
-    if overall <= 3:
-        badge_color = "🟢"
-        level = "Easy"
-    elif overall <= 6:
-        badge_color = "🟡"
-        level = "Intermediate"
-    else:
-        badge_color = "🔴"
-        level = "Advanced"
-    
-    # Score Summary Card
-    st.markdown("### 📊 Score Analysis")
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Difficulty", f"{overall}/10", level)
-    col2.metric("Key", metrics["key"])
-    col3.metric("Time", metrics["time_signature"])
-    col4.metric("Measures", metrics["total_measures"])
-    
-    # Difficulty Breakdown
-    with st.expander(f"{badge_color} Difficulty Breakdown", expanded=False):
-        breakdown_labels = {
-            "key_complexity": "🎵 Key Complexity",
-            "rhythmic_complexity": "🥁 Rhythmic Complexity",
-            "chord_density": "🎹 Chord Density",
-            "hand_span": "🖐️ Hand Span",
-            "note_density": "📝 Note Density",
-            "range": "📏 Pitch Range",
-        }
-        for key, label in breakdown_labels.items():
-            val = metrics.get(key, 0)
-            st.progress(val / 10, text=f"{label}: {val}/10")
-    
-    # Practice Plan
-    with st.expander("📅 Practice Plan", expanded=False):
-        st.markdown(st.session_state.get("score_plan", "No plan available."))
-    
-    # Hardest Measures
-    with st.expander("🔥 Hardest Measures", expanded=False):
-        for m in st.session_state.get("score_hardest", []):
-            reasons = ", ".join(m["reasons"])
-            st.markdown(f"- **Measure {m['measure']}** ({m['part']}): score {m['difficulty']} — {reasons}")
-    
-    st.markdown("---")
+    _emit(1, 1, "Đang lập chỉ mục cho Gia sư AI...", 95)
 
-st.set_page_config(page_title="Piano AI Tutor", page_icon="src/ui/assets/app_icon.png", layout="wide")
+    # Build RAG QA chain (non-fatal if local embeddings/Ollama not yet active)
+    qa_chain = None
+    rag_ready = False
+    rag_error = None
+    try:
+        global_summary, measure_docs = parser.parse_to_rag_documents(
+            musicxml_path,
+            score=parsed_score,
+            analysis=analysis_payload,
+            roll_data=roll_data,
+        )
+        embedder = _get_embedder()
+        vector_store = embedder.embed_documents(measure_docs)
+        chatbot = _get_chatbot()
+        qa_chain = chatbot.get_qa_chain(
+            vector_store,
+            score_summary=global_summary,
+            measure_docs=measure_docs,
+        )
+        rag_ready = True
+    except Exception as e:
+        rag_error = str(e)
 
-st.title("🎹 Piano RAG Web")
-st.markdown("""
-Welcome to the Piano AI Tutor! 
-This application helps acoustic piano players analyze sheet music and learn music theory.
-""")
+    display_label = first_name if len(uploaded_files) == 1 else f"{first_name} (+{len(uploaded_files) - 1})"
+    session = ScoreSession(
+        session_id=uuid.uuid4().hex,
+        filename=display_label,
+        musicxml_path=musicxml_path,
+        musicxml_name=os.path.basename(musicxml_path),
+        omr_engine=used_engine,
+        roll_data=roll_data,
+        analysis=analysis_payload,
+        qa_chain=qa_chain,
+        rag_ready=rag_ready,
+        rag_error=rag_error,
+        warnings=warnings,
+    )
+    _store_session(session)
+    return session
 
-st.sidebar.title("Navigation")
-phase = st.sidebar.radio("Select Phase", [
-    "Final Pipeline",
-    "Phase 3: Real-Time Pitch (Beta)",
-])
 
-if phase == "Final Pipeline":
-    st.header("🎹 Piano AI Tutor: Final Pipeline")
-    st.info("Upload a photo/PDF of sheet music or a MusicXML file to generate the piano roll, analyze difficulty, and chat with it.")
+def _evaluate_practice_sync(
+    session: ScoreSession,
+    audio_part: UploadedPart,
+    target_measure_raw: str,
+) -> dict[str, Any]:
+    from src.audio.score_follower import ScoreFollower
 
-    uploaded_files = st.file_uploader("Upload Sheet Music (Image, PDF, or MusicXML)", type=["pdf", "png", "jpg", "jpeg", "xml", "musicxml", "mxl"], accept_multiple_files=True)
-    
-    omr_engine = st.radio("OMR Engine", ["Fast (Audiveris)", "Pro (Oemer)"], horizontal=True)
+    ext = os.path.splitext(audio_part.filename)[1].lower() or ".wav"
+    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp_in:
+        tmp_in.write(audio_part.content)
+        tmp_in_path = tmp_in.name
 
-    if uploaded_files:
-        submit = st.button("Submit ➡️", type="primary")
-        
-        file_names_key = "|".join([f.name for f in uploaded_files])
-        is_already_processed = st.session_state.get("final_processed_file") == file_names_key
-        
-        if submit or is_already_processed:
-            if not is_already_processed:
-                with st.spinner("Processing file(s)..."):
-                    base_name = os.path.splitext(uploaded_files[0].name)[0]
-                    
-                    try:
-                        import tempfile
-                        from PIL import Image
-                        import io
-                        
-                        with tempfile.TemporaryDirectory() as tmp_dir:
-                            # Case 1: MusicXML
-                            if len(uploaded_files) == 1 and uploaded_files[0].name.lower().endswith(('.xml', '.musicxml', '.mxl')):
-                                final_out_dir = os.path.join(os.getcwd(), "data", "piano_sheet", "raw_musicxml")
-                                os.makedirs(final_out_dir, exist_ok=True)
-                                musicxml_path = os.path.join(final_out_dir, uploaded_files[0].name)
-                                
-                                with open(musicxml_path, "wb") as f:
-                                    f.write(uploaded_files[0].getvalue())
-                                    
-                            # Case 2: PDF
-                            elif len(uploaded_files) == 1 and uploaded_files[0].name.lower().endswith('.pdf'):
-                                input_path = os.path.join(tmp_dir, uploaded_files[0].name)
-                                with open(input_path, "wb") as f:
-                                    f.write(uploaded_files[0].getvalue())
-                                    
-                                if "Pro" in omr_engine:
-                                    # Oemer cannot read PDFs — convert pages to images first
-                                    from pdf2image import convert_from_path
-                                    from src.omr.oemer_runner import OemerRunner
-                                    pages = convert_from_path(input_path, dpi=200)
-                                    saved_paths = []
-                                    for idx, page in enumerate(pages):
-                                        p = os.path.join(tmp_dir, f"{base_name}_page{idx}.png")
-                                        page.save(p, format="PNG")
-                                        saved_paths.append(p)
-                                    omr = OemerRunner()
-                                    musicxml_path = omr.process_images(saved_paths, base_name)
-                                else:
-                                    omr = AudiverisRunner()
-                                    musicxml_path = omr.process_image(input_path)
-                                
-                            # Case 3: Images (Single or Multiple)
-                            else:
-                                from PIL import ImageEnhance
-                                raw_images = [f for f in uploaded_files if not f.name.lower().endswith('.pdf')]
-                                if not raw_images:
-                                    raise ValueError("No valid image files found in the upload.")
-
-                                if "Pro" in omr_engine:
-                                    # Oemer is a neural network — feed clean images, no contrast hacking
-                                    from src.omr.oemer_runner import OemerRunner
-                                    saved_paths = []
-                                    for i, f in enumerate(raw_images):
-                                        img = Image.open(io.BytesIO(f.getvalue())).convert('RGB')
-                                        p = os.path.join(tmp_dir, f"{base_name}_{i}.png")
-                                        img.save(p, format="PNG")
-                                        saved_paths.append(p)
-                                    omr = OemerRunner()
-                                    musicxml_path = omr.process_images(saved_paths, base_name)
-                                else:
-                                    # Audiveris: binarize + boost contrast/sharpness and cap resolution
-                                    images = []
-                                    for f in raw_images:
-                                        img = Image.open(io.BytesIO(f.getvalue())).convert('RGB')
-                                        
-                                        # Step 1: Boost contrast and sharpness slightly to help Audiveris
-                                        img = ImageEnhance.Contrast(img).enhance(1.2)
-                                        img = ImageEnhance.Sharpness(img).enhance(1.2)
-                                        
-                                        # Step 2: Cap resolution (Audiveris crashes > 18MP or fails < 4MP)
-                                        pixels = img.width * img.height
-                                        if pixels > 18000000:
-                                            scale = (18000000 / pixels) ** 0.5
-                                            img = img.resize((int(img.width * scale), int(img.height * scale)), Image.Resampling.LANCZOS)
-                                        elif pixels < 4000000:
-                                            scale = (8000000 / pixels) ** 0.5
-                                            img = img.resize((int(img.width * scale), int(img.height * scale)), Image.Resampling.LANCZOS)
-                                        images.append(img)
-
-                                    if len(images) == 1:
-                                        input_path = os.path.join(tmp_dir, f"{base_name}.png")
-                                        images[0].save(input_path, format="PNG", dpi=(300, 300))
-                                    else:
-                                        # Merge pages into a single PDF for Audiveris
-                                        input_path = os.path.join(tmp_dir, f"{base_name}.pdf")
-                                        images[0].save(input_path, save_all=True, append_images=images[1:], resolution=300.0)
-                                    
-                                    omr = AudiverisRunner()
-                                    musicxml_path = omr.process_image(input_path)
-
-                        st.session_state.final_musicxml_path = musicxml_path
-                        st.session_state.final_musicxml_name = os.path.basename(musicxml_path)
-                        
-                        # 1. Parse & Embed for RAG (Phase 1/2)
-                        parser = MusicXMLParser()
-                        chunks = parser.parse_to_chunks(musicxml_path)
-                        embedder = DocumentEmbedder()
-                        vector_store = embedder.embed_chunks(chunks)
-                        chatbot = MusicTutorChatbot(model_name="qwen2.5:7b")
-                        st.session_state.qa_chain = chatbot.get_qa_chain(vector_store)
-                        st.session_state.chatbot = chatbot
-
-                        # 2. Analyze Difficulty
-                        display_score_analysis(musicxml_path)
-
-                        # 3. Parse for Piano Roll (Phase 4)
-                        roll_data = parser.parse_to_roll(musicxml_path, fix_omr_lh_octave=False)
-                        st.session_state.final_roll_data = roll_data
-                        
-                        st.session_state.final_processed_file = file_names_key
-                        st.session_state.messages = []
-                        
-                    except Exception as e:
-                        st.error(f"Error processing file: {e}")
-                        
-        # Download button for the MusicXML file
-        if st.session_state.get("final_musicxml_path") and os.path.exists(st.session_state.final_musicxml_path):
-            with open(st.session_state.final_musicxml_path, "rb") as f:
-                st.download_button(
-                    label="📥 Download MusicXML",
-                    data=f,
-                    file_name=st.session_state.final_musicxml_name,
-                    mime="application/xml"
-                )
-        
-        # Always render the score analysis (Difficulty, Practice Plan, etc.)
-        render_score_analysis()
-
-        # Render Piano Roll
-        roll_data = st.session_state.get("final_roll_data")
-        if roll_data and roll_data.get("notes"):
-            st.markdown("### 🎹 Interactive Piano Roll")    
-            
-            note_count = len(roll_data["notes"])
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Notes", note_count)
-            col2.metric("Tempo", f"{roll_data['tempo_bpm']} BPM")
-            col3.metric("Total Beats", f"{roll_data['total_beats']:.1f}")
-            
-            html = render_piano_roll(roll_data, height=650, key_height=100)
-            components.html(html, height=650, scrolling=False)
-            
-            # Practice mode snippet
-            st.markdown("---")
-            st.markdown("### 🎤 Practice Mode (Auto Score Following)")
-            st.caption("Record yourself playing a measure. The AI will automatically detect which measure you played and grade you!")
-            
-            col_up2, col_rec2 = st.columns(2)
-            with col_up2:
-                practice_audio = st.file_uploader("Upload Audio/Video", type=["wav", "mp3", "m4a", "mp4", "ogg", "flac"], key="final_practice_audio")
-            with col_rec2:
-                from streamlit_mic_recorder import mic_recorder
-                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
-                recorded_practice = mic_recorder(start_prompt="🔴 Record", stop_prompt="⏹️ Stop", key='recorder_final')
-
-            audio_bytes = None
-            
-            if practice_audio is not None:
-                audio_bytes = practice_audio.read()
-            elif recorded_practice is not None:
-                audio_bytes = recorded_practice['bytes']
-
-            if audio_bytes is not None:
-                with st.spinner("Detecting your notes and aligning with the score..."):
-                    from src.audio.pitch_tracker import PitchTracker
-                    from src.audio.score_follower import ScoreFollower
-                    from pydub import AudioSegment
-
-                    # Determine file extension if uploaded
-                    ext = ".wav"
-                    if practice_audio is not None:
-                        ext = os.path.splitext(practice_audio.name)[1].lower()
-
-                    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp_in:
-                        tmp_in.write(audio_bytes)
-                        tmp_in_path = tmp_in.name
-                        
-                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_out:
-                        tmp_out_path = tmp_out.name
-
-                    try:
-                        # Automatically convert any media format (mp4, m4a, mp3, etc) to WAV
-                        audio_seg = AudioSegment.from_file(tmp_in_path)
-                        audio_seg.export(tmp_out_path, format="wav")
-                        
-                        tracker = PitchTracker()
-                        detected = tracker.detect_from_file(tmp_out_path)
-                        
-                        follower = ScoreFollower()
-                        target_measure = follower.find_target_measure(detected, roll_data)
-                        
-                    except Exception as e:
-                        st.error(f"Detection failed: {e}")
-                        detected = []
-                        target_measure = 1
-                    finally:
-                        if os.path.exists(tmp_in_path):
-                            os.remove(tmp_in_path)
-                        if os.path.exists(tmp_out_path):
-                            os.remove(tmp_out_path)
-                        
-                st.info(f"🎯 **Auto-detected Measure {target_measure}**")
-
-                # Expected notes for target measure
-                expected_notes = set()
-                for n in roll_data["notes"]:
-                    if n["measure"] == target_measure:
-                        expected_notes.add(n["note"])
-
-                detected_note_names = set(d["note"] for d in detected)
-
-                correct = expected_notes & detected_note_names
-                missing = expected_notes - detected_note_names
-                extra   = detected_note_names - expected_notes
-
-                st.markdown(f"**Measure {target_measure} — Expected:** `{', '.join(sorted(expected_notes)) or 'none'}`")
-                st.markdown(f"**You played:** `{', '.join(sorted(detected_note_names)) or 'nothing detected'}`")
-
-                c1, c2, c3 = st.columns(3)
-                c1.metric("✅ Correct", len(correct))
-                c2.metric("❌ Missing", len(missing))
-                c3.metric("⚠️ Extra", len(extra))
-
-                if not missing and not extra:
-                    st.success("🎉 Perfect! All notes correct. Move to the next measure!")
-                elif not missing:
-                    st.warning(f"Extra notes (not in score): {', '.join(sorted(extra))}")
-                else:
-                    st.error(f"Missing: {', '.join(sorted(missing))}")
-                    if extra:
-                        st.warning(f"Extra (not in score): {', '.join(sorted(extra))}")
-
-        # Render Chat
-        st.markdown("---")
-        st.markdown("### 💬 Chat with your score")
-        if "messages" not in st.session_state:
-            st.session_state.messages = []
-            
-        for message in st.session_state.messages:
-            with st.chat_message(message["role"]):
-                st.markdown(message["content"])
-
-        if prompt := st.chat_input("Ask a theory or fingering question..."):
-            st.session_state.messages.append({"role": "user", "content": prompt})
-            with st.chat_message("user"):
-                st.markdown(prompt)
-                
-            with st.chat_message("assistant"):
-                with st.spinner("Thinking..."):
-                    if "qa_chain" in st.session_state:
-                        response = st.session_state.chatbot.get_answer(prompt, st.session_state.qa_chain)
-                    else:
-                        response = "Error: QA Chain not initialized."
-                st.markdown(response)
-            st.session_state.messages.append({"role": "assistant", "content": response})
-
-elif phase == "Phase 3: Real-Time Pitch (Beta)":
-    st.header("🎤 Phase 3: Real-Time Pitch Tracker")
-    st.caption("Upload a WAV file or record your piano directly to detect the exact notes played.")
-
-    from streamlit_mic_recorder import mic_recorder
-    
-    col_up, col_rec = st.columns(2)
-    with col_up:
-        uploaded_audio = st.file_uploader("Upload WAV file", type=["wav"])
-    with col_rec:
-        st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
-        recorded_audio = mic_recorder(start_prompt="🔴 Start Recording", stop_prompt="⏹️ Stop Recording", key='recorder')
-
-    audio_bytes = None
-    audio_name = None
-    
-    if uploaded_audio is not None:
-        audio_bytes = uploaded_audio.getvalue()
-        audio_name = uploaded_audio.name
-    elif recorded_audio is not None:
-        audio_bytes = recorded_audio['bytes']
-        # Use a unique name based on id so we re-process when a new recording is made
-        audio_name = f"recorded_audio_{recorded_audio['id']}.wav"
-    
-    if audio_bytes is not None:
-        if "processed_audio" not in st.session_state or st.session_state.processed_audio != audio_name:
-            with st.spinner("Running pitch detection... this might take a moment"):
-                from src.audio.pitch_tracker import PitchTracker
-                
-                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                    tmp.write(audio_bytes)
-                    tmp_audio_path = tmp.name
-                
-                try:
-                    tracker = PitchTracker()
-                    detected = tracker.detect_from_file(tmp_audio_path)
-                    st.session_state.detected_notes = detected
-                    st.session_state.processed_audio = audio_name
-                except Exception as e:
-                    st.error(f"Detection failed: {e}")
-                    st.session_state.detected_notes = []
-                finally:
-                    os.remove(tmp_audio_path)
-        
-        detected = st.session_state.get("detected_notes", [])
-        
-        if not detected:
-            st.warning("No notes detected. Try a recording with clearer piano sounds.")
+    tmp_wav_path = None
+    try:
+        if ext == ".wav":
+            analysis_wav_path = tmp_in_path
         else:
-            st.success(f"Detected {len(detected)} note(s)!")
-            st.markdown("### Detected Notes")
-            cols = st.columns(len(detected))
-            for i, note in enumerate(detected):
-                conf = note["confidence"]
-                color = "🟢" if conf > 0.7 else ("🟡" if conf > 0.4 else "🔴")
-                cols[i].metric(
-                    label=color + " " + note["note"],
-                    value=f"MIDI {note['midi']}",
-                    delta=f"{conf*100:.0f}% confidence"
-                )
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_out:
+                tmp_wav_path = tmp_out.name
+            from pydub import AudioSegment
+            audio_seg = AudioSegment.from_file(tmp_in_path)
+            audio_seg.export(tmp_wav_path, format="wav")
+            analysis_wav_path = tmp_wav_path
 
-            # Cross-phase comparison (only if a score is loaded)
-            if "score_metrics" in st.session_state:
-                st.markdown("---")
-                st.markdown("### 🎼 Compare with Loaded Score")
-                st.caption("A score is loaded from Phase 1/2. Enter a measure number to compare its notes against what you just played.")
+        tracker = _get_pitch_tracker()
+        detected = tracker.detect_from_file(analysis_wav_path)
+    finally:
+        if os.path.exists(tmp_in_path):
+            os.remove(tmp_in_path)
+        if tmp_wav_path and os.path.exists(tmp_wav_path):
+            os.remove(tmp_wav_path)
 
-                measure_num = st.number_input(
-                    "Measure number to compare",
-                    min_value=1,
-                    max_value=st.session_state.score_metrics.get("total_measures", 100),
-                    value=1,
-                    step=1
-                )
-
-                if st.button("Compare Notes"):
-                    if "score_file_path" in st.session_state:
-                        import music21
-                        try:
-                            score = music21.converter.parse(st.session_state.score_file_path).stripTies()
-                            # Get notes from the specified measure across all parts
-                            expected_notes = set()
-                            for part in score.parts:
-                                for measure in part.getElementsByClass('Measure'):
-                                    if measure.number == measure_num:
-                                        for el in measure.notes:
-                                            if hasattr(el, 'pitch'):
-                                                expected_notes.add(el.pitch.name + str(el.pitch.octave))
-                                            elif hasattr(el, 'pitches'):
-                                                for p in el.pitches:
-                                                    expected_notes.add(p.name + str(p.octave))
-
-                            detected_note_names = set(n["note"] for n in detected)
-
-                            correct = expected_notes & detected_note_names
-                            missing = expected_notes - detected_note_names
-                            extra = detected_note_names - expected_notes
-
-                            col1, col2, col3 = st.columns(3)
-                            col1.metric("✅ Correct", len(correct))
-                            col2.metric("❌ Missing", len(missing))
-                            col3.metric("⚠️ Extra", len(extra))
-
-                            if correct:
-                                st.success(f"Correct: {', '.join(sorted(correct))}")
-                            if missing:
-                                st.error(f"Missing: {', '.join(sorted(missing))}")
-                            if extra:
-                                st.warning(f"Extra (not in score): {', '.join(sorted(extra))}")
-                        except Exception as e:
-                            st.error(f"Could not compare: {e}")
-                    else:
-                        st.info("Score file path not found in session. Please re-upload the score in Phase 1.")
+    roll_data = session.roll_data
+    auto_detected = True
+    if target_measure_raw and target_measure_raw != "auto":
+        try:
+            target_measure = int(target_measure_raw)
+            auto_detected = False
+        except ValueError:
+            target_measure = ScoreFollower().find_target_measure(detected, roll_data)
     else:
-        st.info("👆 Upload a WAV file above to get started. You can record yourself playing single notes, intervals, or chords.")
+        target_measure = ScoreFollower().find_target_measure(detected, roll_data)
+
+    # Build MIDI -> score spelling lookup for this measure
+    measure_notes = [n for n in roll_data.get("notes", []) if n["measure"] == target_measure]
+    midi_spelling: dict[int, str] = {}
+    for n in measure_notes:
+        m_val = int(n["midi"])
+        if m_val not in midi_spelling:
+            midi_spelling[m_val] = format_music21_note_display(n.get("note", ""), m_val)
+
+    expected_midis = set(midi_spelling.keys())
+    detected_midis = {int(d["midi"]) for d in detected}
+
+    correct_midis = sorted(expected_midis & detected_midis)
+    missing_midis = sorted(expected_midis - detected_midis)
+    extra_midis = sorted(detected_midis - expected_midis)
+
+    def _fmt_list(midis: list[int]) -> list[dict[str, Any]]:
+        return [
+            {"midi": m, "note": midi_spelling.get(m, midi_to_ascii_note(m))}
+            for m in midis
+        ]
+
+    measure_start_beat = min((float(n["start_beat"]) for n in measure_notes), default=0.0)
+
+    return {
+        "target_measure": target_measure,
+        "auto_detected": auto_detected,
+        "measure_start_beat": measure_start_beat,
+        "detected_count": len(detected),
+        "correct": _fmt_list(correct_midis),
+        "missing": _fmt_list(missing_midis),
+        "extra": _fmt_list(extra_midis),
+        "events": [
+            {
+                "midi": int(d["midi"]),
+                "note": midi_spelling.get(int(d["midi"]), midi_to_ascii_note(int(d["midi"]))),
+                "confidence": round(float(d["confidence"]), 3),
+                "start_time": round(float(d["start_time"]), 3),
+                "end_time": round(float(d["end_time"]), 3),
+            }
+            for d in detected
+        ],
+    }
+
+
+class ChatRequest(BaseModel):
+    session_id: str
+    message: str
+    history: list[dict[str, str]] = []
+
+
+@app.get("/", include_in_schema=False)
+async def serve_index():
+    index_path = os.path.join(UI_DIR, "index.html")
+    return FileResponse(index_path, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/health")
+async def health_check():
+    return {"status": "ok", "active_sessions": len(_SESSIONS)}
+
+
+@app.get("/api/models")
+async def list_models():
+    return {"models": get_pipeline_models_metadata()}
+
+
+def _serialize_session(session: ScoreSession) -> dict[str, Any]:
+    return {
+        "session_id": session.session_id,
+        "filename": session.filename,
+        "musicxml_name": session.musicxml_name,
+        "omr_engine": session.omr_engine,
+        "roll_data": session.roll_data,
+        "analysis": session.analysis,
+        "rag_ready": session.rag_ready,
+        "rag_error": session.rag_error,
+        "warnings": session.warnings,
+    }
+
+
+@app.post("/api/score/process")
+async def process_score(request: Request):
+    fields, files = await parse_multipart_request(request)
+    uploaded = files.get("files", [])
+    if not uploaded:
+        raise HTTPException(status_code=400, detail="No sheet music file uploaded.")
+
+    prev_id = fields.get("previous_session_id", "").strip()
+    if prev_id:
+        _SESSIONS.pop(prev_id, None)
+
+    omr_engine = fields.get("omr_engine", "audiveris").strip().lower()
+    if omr_engine not in ("audiveris", "oemer"):
+        omr_engine = "audiveris"
+
+    fix_lh_octave = fields.get("fix_lh_octave", "false").lower() == "true"
+
+    accept = request.headers.get("accept", "")
+    if "application/x-ndjson" in accept:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        def _push_event(evt: dict[str, Any]) -> None:
+            loop.call_soon_threadsafe(q.put_nowait, evt)
+
+        def _worker() -> None:
+            try:
+                sess = _process_score_sync(
+                    uploaded, omr_engine, fix_lh_octave, progress_cb=_push_event
+                )
+                _push_event({"type": "result", "data": _serialize_session(sess)})
+            except Exception as exc:
+                _push_event({"type": "error", "detail": str(exc)})
+            finally:
+                loop.call_soon_threadsafe(q.put_nowait, None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+        async def _stream_events():
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                yield json.dumps(item, ensure_ascii=False) + "\n"
+
+        return StreamingResponse(
+            _stream_events(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    try:
+        session = await run_in_threadpool(_process_score_sync, uploaded, omr_engine, fix_lh_octave)
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+    return _serialize_session(session)
+
+
+@app.get("/api/score/{session_id}/musicxml")
+async def download_musicxml(session_id: str):
+    session = _SESSIONS.get(session_id)
+    if not session or not os.path.exists(session.musicxml_path):
+        raise HTTPException(status_code=404, detail="Score session or MusicXML file not found.")
+    return FileResponse(
+        session.musicxml_path,
+        media_type="application/xml",
+        filename=session.musicxml_name,
+    )
+
+
+@app.delete("/api/score/{session_id}")
+async def delete_score_session(session_id: str):
+    existed = _SESSIONS.pop(session_id, None) is not None
+    return {"cleared": existed, "session_id": session_id}
+
+
+@app.post("/api/practice/evaluate")
+async def evaluate_practice(request: Request):
+    fields, files = await parse_multipart_request(request)
+    session_id = fields.get("session_id", "").strip()
+    session = _SESSIONS.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Active score session not found. Please upload a score first.")
+
+    audio_list = files.get("audio", [])
+    if not audio_list:
+        raise HTTPException(status_code=400, detail="No audio recording provided.")
+
+    target_measure = fields.get("target_measure", "auto").strip()
+    try:
+        result = await run_in_threadpool(_evaluate_practice_sync, session, audio_list[0], target_measure)
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"Audio evaluation failed: {e}")
+
+
+def _format_ollama_error(err_msg: str) -> str:
+    if "Connection refused" in err_msg or "11434" in err_msg or "ConnectError" in err_msg:
+        return "Không kết nối được tới Ollama local (cổng 11434). Hãy bật Ollama và kiểm tra model đang cấu hình."
+    return f"Tutor error: {err_msg}"
+
+
+@app.post("/api/chat")
+async def chat_with_tutor(payload: ChatRequest, request: Request):
+    session = _SESSIONS.get(payload.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Score session not found. Please upload a score first.")
+
+    if not session.rag_ready or session.qa_chain is None:
+        detail = session.rag_error or "RAG tutor is not initialized for this score."
+        raise HTTPException(status_code=503, detail=f"RAG unavailable: {detail}")
+
+    question = payload.message.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+
+    chatbot = _get_chatbot()
+    accept = request.headers.get("accept", "")
+
+    if "application/x-ndjson" in accept:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        def _push(evt: dict[str, Any]) -> None:
+            loop.call_soon_threadsafe(q.put_nowait, evt)
+
+        def _worker() -> None:
+            full_parts: list[str] = []
+            try:
+                for delta in chatbot.stream_answer(question, session.qa_chain, payload.history):
+                    full_parts.append(delta)
+                    _push({"type": "token", "delta": delta})
+                _push({"type": "done", "answer": "".join(full_parts)})
+            except Exception as exc:
+                _push({"type": "error", "detail": _format_ollama_error(str(exc))})
+            finally:
+                loop.call_soon_threadsafe(q.put_nowait, None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+        async def _stream_chat():
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                yield json.dumps(item, ensure_ascii=False) + "\n"
+
+        return StreamingResponse(
+            _stream_chat(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    try:
+        answer = await run_in_threadpool(chatbot.get_answer, question, session.qa_chain, payload.history)
+        return {"answer": answer}
+    except Exception as e:
+        err_msg = str(e)
+        if "Connection refused" in err_msg or "11434" in err_msg or "ConnectError" in err_msg:
+            raise HTTPException(status_code=503, detail=_format_ollama_error(err_msg))
+        raise HTTPException(status_code=500, detail=f"Tutor error: {err_msg}")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Piano AI Studio — Local FastAPI Server & Web Workspace",
+    )
+    presets_help = ", ".join(f"{k} -> {v}" for k, v in SLM_PRESETS.items())
+    parser.add_argument("--slm", "--model", dest="slm", default=os.getenv("PIANO_AI_OLLAMA_MODEL", OLLAMA_MODEL_NAME), help=f"Local Ollama SLM model or alias ({presets_help}). Default: %(default)s")
+    parser.add_argument("--embed-device", choices=["cpu", "cuda", "auto"], default=os.getenv("PIANO_AI_EMBEDDING_DEVICE", EMBEDDING_DEVICE), help="Device for RAG embedding model (default: %(default)s)")
+    parser.add_argument("--host", default=os.getenv("PIANO_AI_HOST", "127.0.0.1"), help="Server bind host (default: %(default)s)")
+    parser.add_argument("--port", type=int, default=int(os.getenv("PIANO_AI_PORT", "8000")), help="Server bind port (default: %(default)s)")
+    return parser
+
+
+def apply_cli_args(args: argparse.Namespace) -> tuple[str, str]:
+    """Apply parsed CLI model & device flags to runtime state and environment."""
+    global _RUNTIME_SLM_MODEL, _RUNTIME_EMBED_DEVICE, _CHATBOT_SINGLETON, _EMBEDDER_SINGLETON
+    resolved_slm = resolve_slm_model(args.slm)
+    resolved_embed_device = (args.embed_device or "cpu").strip().lower()
+
+    if resolved_slm != _RUNTIME_SLM_MODEL:
+        _CHATBOT_SINGLETON = None
+    if resolved_embed_device != _RUNTIME_EMBED_DEVICE:
+        _EMBEDDER_SINGLETON = None
+
+    _RUNTIME_SLM_MODEL = resolved_slm
+    _RUNTIME_EMBED_DEVICE = resolved_embed_device
+    os.environ["PIANO_AI_OLLAMA_MODEL"] = resolved_slm
+    os.environ["PIANO_AI_EMBEDDING_DEVICE"] = resolved_embed_device
+    return resolved_slm, resolved_embed_device
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    cli_args = build_arg_parser().parse_args()
+    active_slm, active_embed_dev = apply_cli_args(cli_args)
+    print(
+        f"Piano AI Studio | SLM: {active_slm} | Embed device: {active_embed_dev} "
+        f"| http://{cli_args.host}:{cli_args.port}"
+    )
+    uvicorn.run(app, host=cli_args.host, port=cli_args.port, reload=False)

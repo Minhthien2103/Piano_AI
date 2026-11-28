@@ -1,5 +1,6 @@
 @echo off
-echo Starting Piano AI in project environment...
-cd /d "d:\STUDY\BIN\CS\PROJECT\Piano_AI"
-C:\Users\Lenovo\anaconda3\envs\project\python.exe -m streamlit run src/app/main.py
+echo Starting Piano AI Studio (FastAPI)...
+cd /d "%~dp0"
+start "" "http://127.0.0.1:8000"
+C:\Users\Lenovo\anaconda3\envs\project\python.exe -m uvicorn src.app.main:app --host 127.0.0.1 --port 8000
 pause

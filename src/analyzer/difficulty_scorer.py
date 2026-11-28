@@ -14,9 +14,10 @@ class DifficultyScorer:
             "range": 0.10,
         }
 
-    def analyze(self, file_path: str) -> dict:
-        """Analyze a MusicXML/.mxl file and return difficulty metrics."""
-        score = music21.converter.parse(file_path)
+    def analyze(self, file_path: str, score: music21.stream.Score | None = None) -> dict:
+        """Analyze a MusicXML/.mxl file (or pre-parsed Score) and return difficulty metrics."""
+        if score is None:
+            score = music21.converter.parse(file_path)
         
         metrics = {
             "key_complexity": self._key_complexity(score),
@@ -125,20 +126,16 @@ class DifficultyScorer:
             return round(min(6.2 + (max_span - 12) * 0.8, 10), 1)
 
     def _note_density(self, score) -> float:
-        """Notes per measure. More notes per measure = harder."""
+        """Notes per measure across the full score. More notes per measure = harder."""
+        measure_totals: dict[int, int] = {}
         for part in score.parts:
-            measures = part.getElementsByClass('Measure')
-            if not measures:
-                continue
-            note_counts = []
-            for m in measures:
-                count = len(m.notes)
-                note_counts.append(count)
-            if note_counts:
-                avg = statistics.mean(note_counts)
-                # 4 notes/measure = easy(2), 8 = medium(5), 16+ = hard(9)
-                raw = 1 + (avg / 2)
-                return round(min(max(raw, 1), 10), 1)
+            for m in part.getElementsByClass('Measure'):
+                measure_totals[m.number] = measure_totals.get(m.number, 0) + len(m.flatten().notes)
+        if measure_totals:
+            avg = statistics.mean(measure_totals.values())
+            # 4 notes/measure = easy(3), 8 = medium(5), 16+ = hard(9+)
+            raw = 1 + (avg / 2)
+            return round(min(max(raw, 1), 10), 1)
         return 1.0
 
     def _pitch_range(self, score) -> float:

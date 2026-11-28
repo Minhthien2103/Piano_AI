@@ -1,0 +1,130 @@
+"""
+Centralized configuration for models, external binaries, and pipeline thresholds.
+Override via environment variables when testing alternative models or paths.
+"""
+
+import os
+
+# --- Directories ---
+DATA_DIR = os.getenv("PIANO_AI_DATA_DIR", "data")
+RAW_MUSICXML_DIR = os.getenv(
+    "PIANO_AI_RAW_MUSICXML_DIR",
+    os.path.join(DATA_DIR, "piano_sheet", "raw_musicxml"),
+)
+
+# --- Stage 1: Optical Music Recognition (OMR) ---
+AUDIVERIS_DEFAULT_WIN = r"C:\Program Files\Audiveris\Audiveris.exe"
+OMR_AUDIVERIS_BIN = os.getenv(
+    "PIANO_AI_AUDIVERIS_BIN",
+    AUDIVERIS_DEFAULT_WIN if os.path.exists(AUDIVERIS_DEFAULT_WIN) else "Audiveris",
+)
+
+OMR_OEMER_ENV_DIR = os.getenv(
+    "PIANO_AI_OEMER_ENV_DIR",
+    r"C:\Users\Lenovo\anaconda3\envs\oemer_env",
+)
+OMR_OEMER_EXE = os.getenv(
+    "PIANO_AI_OEMER_EXE",
+    os.path.join(OMR_OEMER_ENV_DIR, "Scripts", "oemer.exe"),
+)
+OMR_OEMER_LIB_BIN = os.path.join(OMR_OEMER_ENV_DIR, "Library", "bin")
+
+# --- Stage 2: RAG Embeddings & LLM Tutor ---
+EMBEDDING_MODEL_NAME = os.getenv("PIANO_AI_EMBEDDING_MODEL", "intfloat/multilingual-e5-small")
+EMBEDDING_DEVICE = os.getenv("PIANO_AI_EMBEDDING_DEVICE", "cpu")
+VECTOR_COLLECTION_NAME = "music_score"
+RAG_TOP_K = int(os.getenv("PIANO_AI_RAG_TOP_K", "5"))
+
+SLM_PRESETS = {
+    "7b": "qwen2.5:7b",
+    "14b": "qwen2.5:14b",
+    "llama3": "llama3:latest",
+}
+OLLAMA_MODEL_NAME = os.getenv("PIANO_AI_OLLAMA_MODEL", SLM_PRESETS["7b"])
+OLLAMA_TEMPERATURE = float(os.getenv("PIANO_AI_OLLAMA_TEMP", "0.2"))
+
+
+def resolve_slm_model(choice: str | None) -> str:
+    """Map shorthand aliases ('7b', '14b', 'llama3') or explicit Ollama tags to model names."""
+    raw = (choice or "").strip()
+    if not raw:
+        return OLLAMA_MODEL_NAME
+    return SLM_PRESETS.get(raw.lower(), raw)
+
+# --- Stage 3: Acoustic Pitch Tracking & Alignment ---
+PITCH_ONSET_THRESHOLD = float(os.getenv("PIANO_AI_ONSET_THRESHOLD", "0.6"))
+PITCH_FRAME_THRESHOLD = float(os.getenv("PIANO_AI_FRAME_THRESHOLD", "0.5"))
+PITCH_MIN_NOTE_LEN_MS = int(os.getenv("PIANO_AI_MIN_NOTE_MS", "100"))
+
+
+def get_pipeline_models_metadata() -> list[dict]:
+    """Return structured metadata of all active models/engines in the pipeline."""
+    active_embed_model = os.getenv("PIANO_AI_EMBEDDING_MODEL", EMBEDDING_MODEL_NAME)
+    active_embed_device = os.getenv("PIANO_AI_EMBEDDING_DEVICE", EMBEDDING_DEVICE)
+    active_slm = os.getenv("PIANO_AI_OLLAMA_MODEL", OLLAMA_MODEL_NAME)
+    return [
+        {
+            "stage": "OMR (Fast)",
+            "name": "Audiveris CLI",
+            "kind": "Rule-based OMR",
+            "runtime": OMR_AUDIVERIS_BIN,
+            "module": "src/omr/audiveris_runner.py",
+            "notes": "Contrast/sharpness 1.2x, 4MP–18MP resolution clamp.",
+        },
+        {
+            "stage": "OMR (Pro)",
+            "name": "Oemer (seg_net + symbol_net U-Net)",
+            "kind": "ONNX Deep Learning",
+            "runtime": "Isolated Conda env (oemer_env)",
+            "module": "src/omr/oemer_runner.py",
+            "notes": "Clean RGB input (200 DPI PDF rasterization); no binarization.",
+        },
+        {
+            "stage": "Score Parser & Analyzer",
+            "name": "music21",
+            "kind": "Symbolic Music Analysis",
+            "runtime": "Main Python env (project)",
+            "module": "src/parser/mxml_parser.py, src/analyzer/",
+            "notes": "Extracts Piano Roll JSON, 6-metric difficulty, and measure chunks.",
+        },
+        {
+            "stage": "RAG Embeddings",
+            "name": active_embed_model,
+            "kind": "Multilingual SentenceTransformers + Qdrant (:memory:)",
+            "runtime": f"device={active_embed_device}",
+            "module": "src/rag/embeddings.py",
+            "notes": f"VI/EN multilingual retrieval; top-{RAG_TOP_K} chunks + exact measure match.",
+        },
+        {
+            "stage": "RAG Tutor LLM",
+            "name": active_slm,
+            "kind": "Local LLM via Ollama (Streaming)",
+            "runtime": f"ChatOllama (temp={OLLAMA_TEMPERATURE})",
+            "module": "src/rag/chatbot.py",
+            "notes": "Streams tokens live; switch via --slm 7b|14b or PIANO_AI_OLLAMA_MODEL.",
+        },
+        {
+            "stage": "Pitch Tracking",
+            "name": "Spotify basic-pitch (ICASSP 2022)",
+            "kind": "Polyphonic Neural AMT",
+            "runtime": f"onset={PITCH_ONSET_THRESHOLD}, frame={PITCH_FRAME_THRESHOLD}, min={PITCH_MIN_NOTE_LEN_MS}ms",
+            "module": "src/audio/pitch_tracker.py",
+            "notes": "Outputs MIDI pitches, confidence, and timestamps.",
+        },
+        {
+            "stage": "Score Alignment",
+            "name": "Dynamic Time Warping (librosa.sequence.dtw)",
+            "kind": "Iterative Sequence Alignment",
+            "runtime": "NumPy / Librosa",
+            "module": "src/audio/score_follower.py",
+            "notes": "Matches played MIDI sequence to best measure; graded by integer MIDI.",
+        },
+        {
+            "stage": "Piano Synth (Browser)",
+            "name": "Tone.js + Salamander Grand Piano",
+            "kind": "WebAudio Sampler",
+            "runtime": "Browser Client",
+            "module": "src/ui/js/piano_roll.js",
+            "notes": "Latency-compensated 88-key playback.",
+        },
+    ]

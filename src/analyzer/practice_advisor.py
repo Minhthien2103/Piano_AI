@@ -4,27 +4,42 @@ import statistics
 class PracticeAdvisor:
     """Generates practice suggestions based on score analysis."""
 
-    def get_hardest_measures(self, file_path: str, top_n: int = 5) -> list[dict]:
+    def get_hardest_measures(
+        self,
+        file_path: str,
+        top_n: int = 5,
+        score: music21.stream.Score | None = None,
+    ) -> list[dict]:
         """
         Identify the hardest measures by note density and rhythmic complexity.
         Returns a list of dicts with measure number, part, and reason.
         """
-        score = music21.converter.parse(file_path)
+        if score is None:
+            score = music21.converter.parse(file_path)
         measure_scores = []
 
-        for part in score.parts:
-            part_name = part.partName if part.partName else "Unknown Part"
+        parts = list(score.parts)
+        for part_idx, part in enumerate(parts):
+            raw_name = (part.partName or "").strip()
+            if len(parts) == 2 and raw_name.lower() in {"", "piano", "pno", "unknown part"}:
+                part_name = "Right Hand" if part_idx == 0 else "Left Hand"
+            else:
+                part_name = raw_name or f"Part {part_idx + 1}"
+
             for measure in part.getElementsByClass('Measure'):
                 difficulty = 0
                 reasons = []
 
+                flat_notes = list(measure.flatten().notes)
+                flat_all = list(measure.flatten().notesAndRests)
+
                 # Note count
-                note_count = len(measure.notes)
+                note_count = len(flat_notes)
                 difficulty += note_count * 0.5
 
                 # Fast notes
                 fast_notes = sum(
-                    1 for n in measure.notesAndRests
+                    1 for n in flat_all
                     if hasattr(n, 'duration') and n.duration.quarterLength <= 0.25
                 )
                 if fast_notes > 0:
@@ -32,7 +47,7 @@ class PracticeAdvisor:
                     reasons.append(f"{fast_notes} fast notes (16th or shorter)")
 
                 # Chords
-                chords = [el for el in measure.notes if isinstance(el, music21.chord.Chord)]
+                chords = [el for el in flat_notes if isinstance(el, music21.chord.Chord)]
                 if chords:
                     avg_chord_size = statistics.mean([len(c.notes) for c in chords])
                     if avg_chord_size >= 3:
@@ -40,7 +55,7 @@ class PracticeAdvisor:
                         reasons.append(f"dense chords (avg {avg_chord_size:.1f} notes)")
 
                 # Large intervals / hand spans
-                for el in measure.notes:
+                for el in flat_notes:
                     if isinstance(el, music21.chord.Chord) and len(el.notes) >= 2:
                         pitches = sorted([n.pitch.midi for n in el.notes])
                         span = pitches[-1] - pitches[0]
@@ -63,12 +78,17 @@ class PracticeAdvisor:
         measure_scores.sort(key=lambda x: x["difficulty"], reverse=True)
         return measure_scores[:top_n]
 
-    def generate_practice_plan(self, file_path: str, difficulty_metrics: dict) -> str:
+    def generate_practice_plan(
+        self,
+        file_path: str,
+        difficulty_metrics: dict,
+        score: music21.stream.Score | None = None,
+        hardest: list[dict] | None = None,
+    ) -> str:
         """
         Generate a multi-day practice plan based on the score's difficulty.
         Returns a formatted string.
         """
-        score = music21.converter.parse(file_path)
         total_measures = difficulty_metrics.get("total_measures", 0)
         overall = difficulty_metrics.get("overall", 5)
 
@@ -90,7 +110,10 @@ class PracticeAdvisor:
             pace = "careful"
 
         # Get hardest measures for focused practice
-        hardest = self.get_hardest_measures(file_path, top_n=3)
+        if hardest is None:
+            hardest = self.get_hardest_measures(file_path, top_n=3, score=score)
+        else:
+            hardest = hardest[:3]
         hard_measures = [str(m["measure"]) for m in hardest]
 
         plan_lines = []

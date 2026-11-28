@@ -5,6 +5,11 @@ from basic_pitch import ICASSP_2022_MODEL_PATH
 import os
 import tempfile
 import soundfile as sf
+from src.config import (
+    PITCH_ONSET_THRESHOLD,
+    PITCH_FRAME_THRESHOLD,
+    PITCH_MIN_NOTE_LEN_MS,
+)
 
 class PitchTracker:
     """
@@ -42,9 +47,9 @@ class PitchTracker:
         model_output, midi_data, note_events = predict(
             file_path,
             ICASSP_2022_MODEL_PATH,
-            onset_threshold=0.6,
-            frame_threshold=0.5,
-            minimum_note_length=100,  # ms (ignore very short ghost notes)
+            onset_threshold=PITCH_ONSET_THRESHOLD,
+            frame_threshold=PITCH_FRAME_THRESHOLD,
+            minimum_note_length=PITCH_MIN_NOTE_LEN_MS,
         )
         
         results = []
@@ -77,7 +82,7 @@ if __name__ == "__main__":
     
     # Path to test_audio directory relative to this script
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    test_audio_dir = os.path.abspath(os.path.join(current_dir, "../../data/test_audio"))
+    test_audio_dir = os.path.abspath(os.path.join(current_dir, "../../data/audio/test"))
     
     if not os.path.exists(test_audio_dir):
         print(f"Test audio directory not found: {test_audio_dir}")

@@ -9,7 +9,7 @@ Primary reference: [`../../README.md`](../../README.md).
 ## Core Capabilities & Current Status
 
 1. **Dual-Engine Sheet Music Digitization (OMR) — Implemented**
-   - Users upload sheet music as single/multiple images (`.png`, `.jpg`, `.jpeg`), `.pdf`, or pre-existing `.xml`/`.musicxml`/`.mxl` files in `src/app/main.py`.
+   - Users upload sheet music as single/multiple images (`.png`, `.jpg`, `.jpeg`), `.pdf`, or pre-existing `.xml`/`.musicxml`/`.mxl` files in the web studio (`src/ui/` + `src/app/main.py`).
    - **Fast Mode (`Audiveris`):** Rule-based CLI engine for clean, standard scores.
    - **Pro Mode (`Oemer`):** U-Net deep learning engine running in an isolated Conda environment (`oemer_env`) for denser layouts.
    - Users can download the resulting MusicXML file directly from the UI.
@@ -19,15 +19,15 @@ Primary reference: [`../../README.md`](../../README.md).
    - `PracticeAdvisor` highlights the top 5 hardest measures and builds a multi-day practice schedule with technique tips.
 
 3. **Interactive Falling-Notes Piano Roll — Implemented**
-   - Synthesia-style 88-key HTML5 Canvas visualization (`src/ui/piano_roll.html`) with right/left-hand color coding, timeline scrubbing, adjustable BPM, and browser audio playback via `Tone.js` (Salamander Grand Piano samples).
+   - Synthesia-style HiDPI 88-key HTML5 Canvas visualization (`src/ui/js/piano_roll.js`) with right/left-hand color coding, timeline scrubbing, measure seeking, practice key highlights, adjustable BPM, and browser audio playback via `Tone.js` (Salamander Grand Piano samples).
 
 4. **RAG Music Theory & Fingering Tutor — Implemented**
-   - Parses the uploaded score measure-by-measure via `music21`, embeds chunks locally with `all-MiniLM-L6-v2` into an in-memory Qdrant store, and answers questions through a local Ollama LLM (`qwen2.5:7b` in current code; `llama3` in earlier README).
+   - Parses the uploaded score measure-by-measure via `music21`, embeds unified RH+LH chunks locally with `intfloat/multilingual-e5-small` into an in-memory Qdrant store, and streams multi-turn answers token-by-token through a local Ollama LLM (`qwen2.5:7b` default via `src/config.py`).
    - Answers in the same language as the user's question and distinguishes score-grounded facts from general music theory.
 
 5. **Acoustic Pitch Tracking & Practice Mode (Beta) — In Progress**
-   - Users upload an audio/video clip (`.wav`, `.mp3`, `.m4a`, `.mp4`, `.ogg`, `.flac`) or record from the browser microphone (`streamlit-mic-recorder`).
-   - `PitchTracker` uses Spotify's `basic-pitch` neural model to detect polyphonic notes with timestamps; `ScoreFollower` uses Dynamic Time Warping (`librosa.sequence.dtw`) to auto-detect which measure was played and report correct, missing, and extra notes.
+   - Users upload an audio/video clip (`.wav`, `.mp3`, `.m4a`, `.mp4`, `.ogg`, `.flac`, `.webm`) or record directly in the browser via `MediaRecorder`.
+   - `PitchTracker` uses Spotify's `basic-pitch` neural model to detect polyphonic notes with timestamps; `ScoreFollower` uses Dynamic Time Warping (`librosa.sequence.dtw`) to auto-detect which measure was played and grade notes by integer MIDI number.
    - Presented as an experimental practice aid rather than an authoritative real-time grader.
 
 ## Explicit Non-Goals

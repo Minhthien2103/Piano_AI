@@ -1,0 +1,361 @@
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+from src.omr.audiveris_runner import _summarize_audiveris_failure, crop_narrow_staff_region
+from src.omr.mxml_merge import merge_musicxml_files
+from src.config import resolve_slm_model
+from src.app.main import (
+    ScoreSession,
+    _SESSIONS,
+    _store_session,
+    app,
+    apply_cli_args,
+    build_arg_parser,
+    delete_score_session,
+    format_music21_note_display,
+    health_check,
+    list_models,
+    midi_to_ascii_note,
+    parse_multipart_request,
+    serve_index,
+)
+
+
+class _DummyRequest:
+    def __init__(self, headers: dict[str, str], body: bytes):
+        self.headers = headers
+        self._body = body
+
+    async def body(self) -> bytes:
+        return self._body
+
+    async def form(self):
+        raise ImportError("Force stdlib BytesParser fallback")
+
+
+class TestPianoAIBackend(unittest.TestCase):
+    def setUp(self):
+        _SESSIONS.clear()
+
+    def tearDown(self):
+        _SESSIONS.clear()
+
+    def test_midi_and_music21_note_formatting(self):
+        self.assertEqual(midi_to_ascii_note(60), "C4")
+        self.assertEqual(midi_to_ascii_note(61), "C#4")
+        self.assertEqual(midi_to_ascii_note(21), "A0")
+        self.assertEqual(format_music21_note_display("B-3", 58), "Bb3")
+        self.assertEqual(format_music21_note_display("E-4", 63), "Eb4")
+        self.assertEqual(format_music21_note_display("F#4", 66), "F#4")
+
+    def test_session_lifecycle_prevents_stale_sheet_leak(self):
+        s1 = ScoreSession(
+            session_id="sheet1",
+            filename="sheet1.musicxml",
+            musicxml_path="nonexistent1.musicxml",
+            musicxml_name="sheet1.musicxml",
+            omr_engine="musicxml",
+            roll_data={"notes": [{"midi": 60, "measure": 1, "start_beat": 0, "duration_beats": 1}]},
+            analysis={"metrics": {"overall": 3.0}},
+        )
+        _store_session(s1)
+        self.assertIn("sheet1", _SESSIONS)
+
+        res = asyncio.run(delete_score_session("sheet1"))
+        self.assertTrue(res["cleared"])
+        self.assertNotIn("sheet1", _SESSIONS)
+
+        # Deleting again is idempotent
+        res2 = asyncio.run(delete_score_session("sheet1"))
+        self.assertFalse(res2["cleared"])
+
+    def test_stdlib_multipart_parser_fallback(self):
+        boundary = "----PianoAITestBoundary"
+        raw_body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="omr_engine"\r\n\r\n'
+            f"oemer\r\n"
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="files"; filename="test.musicxml"\r\n'
+            f"Content-Type: application/xml\r\n\r\n"
+            f"<score-partwise/>\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+
+        req = _DummyRequest(
+            headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+            body=raw_body,
+        )
+        with patch.dict("sys.modules", {"multipart": None}):
+            fields, files = asyncio.run(parse_multipart_request(req))
+
+        self.assertEqual(fields.get("omr_engine"), "oemer")
+        self.assertEqual(len(files.get("files", [])), 1)
+        self.assertEqual(files["files"][0].filename, "test.musicxml")
+        self.assertEqual(files["files"][0].content, b"<score-partwise/>")
+
+    def test_core_endpoints_and_models_registry(self):
+        health = asyncio.run(health_check())
+        self.assertEqual(health["status"], "ok")
+
+        models_payload = asyncio.run(list_models())
+        self.assertGreaterEqual(len(models_payload["models"]), 7)
+
+        index_resp = asyncio.run(serve_index())
+        self.assertTrue(index_resp.path.endswith("index.html"))
+        self.assertIsNotNone(app)
+
+    def test_asgi_http_routes_and_static_assets(self):
+        async def _call_asgi(method: str, path: str) -> tuple[int, bytes]:
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": method,
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode("ascii"),
+                "query_string": b"",
+                "headers": [(b"host", b"127.0.0.1:8000")],
+                "client": ("127.0.0.1", 50000),
+                "server": ("127.0.0.1", 8000),
+            }
+            messages = []
+            sent_request = False
+
+            async def receive():
+                nonlocal sent_request
+                if not sent_request:
+                    sent_request = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(msg):
+                messages.append(msg)
+
+            await app(scope, receive, send)
+            start_msg = next(m for m in messages if m["type"] == "http.response.start")
+            status = start_msg["status"]
+            headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in start_msg.get("headers", [])}
+            body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+            return status, headers, body
+
+        for route in [
+            "/",
+            "/api/health",
+            "/api/models",
+            "/static/styles.css",
+            "/static/js/app.js",
+            "/static/js/piano_roll.js",
+            "/static/assets/app_icon.png",
+        ]:
+            status, headers, body = asyncio.run(_call_asgi("GET", route))
+            self.assertEqual(status, 200, f"Expected 200 on {route}, got {status}")
+            self.assertGreater(len(body), 20, f"Empty body on {route}")
+            if route == "/" or route.startswith("/static/"):
+                self.assertIn("no-cache", headers.get("cache-control", ""))
+
+        del_status, _, _ = asyncio.run(_call_asgi("DELETE", "/api/score/nonexistent"))
+        self.assertEqual(del_status, 200)
+
+    def test_crop_narrow_staff_region_on_vet_mua_4(self):
+        vet_mua_4 = os.path.join("data", "piano_sheet", "image", "Vet_mua_4.jpg")
+        vet_mua_1 = os.path.join("data", "piano_sheet", "image", "Vet_mua_1.jpg")
+        if not os.path.exists(vet_mua_4):
+            self.skipTest("Vet_mua_4.jpg local fixture not present")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst4 = os.path.join(tmp, "crop4.png")
+            did_crop_4 = crop_narrow_staff_region(vet_mua_4, dst4)
+            self.assertTrue(did_crop_4)
+            with Image.open(dst4) as cropped:
+                # Cropped image should tightly frame measure 109 (much narrower & shorter than 1080x1528, excluding bottom footer)
+                self.assertLess(cropped.width, 600)
+                self.assertLess(cropped.height, 700)
+
+            if os.path.exists(vet_mua_1):
+                dst1 = os.path.join(tmp, "crop1.png")
+                did_crop_1 = crop_narrow_staff_region(vet_mua_1, dst1)
+                self.assertFalse(did_crop_1)
+
+    def test_audiveris_failure_summary_extracts_invalid_sheet(self):
+        sample_log = (
+            "INFO [Vet_mua_1#4] SheetStub 1194 | Sheet Vet_mua_1#4 flagged as invalid.\n"
+            "INFO [Vet_mua_1] Book 596 | Could not export since transcription did not complete successfully\n"
+        )
+        msg, invalid = _summarize_audiveris_failure(sample_log)
+        self.assertEqual(invalid, [4])
+        self.assertIn("#4", msg)
+
+    def test_ndjson_progress_streaming_endpoint(self):
+        boundary = "----StreamTestBoundary"
+        raw_body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="omr_engine"\r\n\r\n'
+            f"audiveris\r\n"
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="files"; filename="p1.jpg"\r\n'
+            f"Content-Type: image/jpeg\r\n\r\n"
+            f"fakeimg\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+
+        def _fake_process(uploaded, omr_engine, fix_lh, progress_cb=None):
+            if progress_cb:
+                progress_cb({"type": "progress", "current": 1, "total": 4, "percent": 20, "message": "Đang đọc trang 1/4 (Audiveris)..."})
+                progress_cb({"type": "progress", "current": 2, "total": 4, "percent": 40, "message": "Đang đọc trang 2/4 (Audiveris)..."})
+            return ScoreSession(
+                session_id="stream1",
+                filename="Vet_mua_1.jpg (+3)",
+                musicxml_path="dummy.musicxml",
+                musicxml_name="Vet_mua_1_audiveris.musicxml",
+                omr_engine="audiveris",
+                roll_data={"notes": [], "tempo_bpm": 120, "time_signature": "6/8", "total_beats": 12},
+                analysis={"metrics": {"overall": 5.0}},
+                warnings=["Trang 4/4 không nhận diện được khuông nhạc hợp lệ nên đã được bỏ qua."],
+            )
+
+        async def _run_stream():
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/score/process",
+                "raw_path": b"/api/score/process",
+                "query_string": b"",
+                "headers": [
+                    (b"host", b"127.0.0.1:8000"),
+                    (b"accept", b"application/x-ndjson"),
+                    (b"content-type", f"multipart/form-data; boundary={boundary}".encode("ascii")),
+                ],
+                "client": ("127.0.0.1", 50001),
+                "server": ("127.0.0.1", 8000),
+            }
+            messages = []
+            sent = False
+
+            async def receive():
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": raw_body, "more_body": False}
+                await asyncio.sleep(10)
+                return {"type": "http.disconnect"}
+
+            async def send(msg):
+                messages.append(msg)
+
+            with patch("src.app.main._process_score_sync", side_effect=_fake_process):
+                await app(scope, receive, send)
+
+            status = next(m["status"] for m in messages if m["type"] == "http.response.start")
+            chunks = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+            return status, [json.loads(line) for line in chunks.decode("utf-8").splitlines() if line.strip()]
+
+        status, events = asyncio.run(_run_stream())
+        self.assertEqual(status, 200)
+        self.assertEqual(events[0]["type"], "progress")
+        self.assertEqual(events[0]["current"], 1)
+        self.assertEqual(events[0]["total"], 4)
+        self.assertEqual(events[-1]["type"], "result")
+        self.assertEqual(events[-1]["data"]["session_id"], "stream1")
+        self.assertEqual(len(events[-1]["data"]["warnings"]), 1)
+
+    def test_merge_musicxml_files_preserves_voice_6_and_renumbers_measures(self):
+        import xml.etree.ElementTree as ET
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = os.path.join(tmp, "p1.musicxml")
+            p2 = os.path.join(tmp, "p2.musicxml")
+            out = os.path.join(tmp, "merged.musicxml")
+
+            xml1 = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0.3">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1"><attributes><divisions>2</divisions><staves>2</staves></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>2</duration><voice>6</voice><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"""
+            xml2 = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0.3">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1"><print/><attributes><divisions>24</divisions><staves>2</staves></attributes>
+      <note><pitch><step>D</step><octave>3</octave></pitch><duration>24</duration><voice>6</voice><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"""
+            with open(p1, "w", encoding="utf-8") as f:
+                f.write(xml1)
+            with open(p2, "w", encoding="utf-8") as f:
+                f.write(xml2)
+
+            merge_musicxml_files([p1, p2], out)
+            root = ET.parse(out).getroot()
+            measures = root.findall("./part[@id='P1']/measure")
+            self.assertEqual([m.attrib["number"] for m in measures], ["1", "2", "3"])
+            self.assertEqual(measures[2].find("print").attrib.get("new-page"), "yes")
+            self.assertEqual(measures[2].find("./attributes/divisions").text, "24")
+            self.assertEqual(measures[2].find("./note/voice").text, "6")
+
+            # Also verify merging real Mo_1 multi-page Audiveris files if present locally
+            mo_pages = [
+                os.path.join("data", "piano_sheet", "raw_musicxml", f"Mo_1_p{i}_audiveris.musicxml")
+                for i in (1, 2, 3)
+            ]
+            if all(os.path.exists(p) for p in mo_pages):
+                mo_out = os.path.join(tmp, "Mo_1_merged.musicxml")
+                merge_musicxml_files(mo_pages, mo_out)
+                mo_root = ET.parse(mo_out).getroot()
+                mo_measures = mo_root.findall("./part[@id='P1']/measure")
+                self.assertEqual(len(mo_measures), 82)
+                self.assertEqual([mo_measures[0].attrib["number"], mo_measures[-1].attrib["number"]], ["1", "82"])
+
+    def test_cli_flag_parser_and_slm_presets(self):
+        self.assertEqual(resolve_slm_model("7b"), "qwen2.5:7b")
+        self.assertEqual(resolve_slm_model("14b"), "qwen2.5:14b")
+        self.assertEqual(resolve_slm_model("llama3"), "llama3:latest")
+        self.assertEqual(resolve_slm_model("gemma3:4b"), "gemma3:4b")
+
+        parser = build_arg_parser()
+        args = parser.parse_args(["--slm", "14b", "--embed-device", "cuda", "--port", "9000"])
+        self.assertEqual(args.port, 9000)
+
+        prev_slm = os.environ.get("PIANO_AI_OLLAMA_MODEL")
+        prev_dev = os.environ.get("PIANO_AI_EMBEDDING_DEVICE")
+        try:
+            active_slm, active_dev = apply_cli_args(args)
+            self.assertEqual(active_slm, "qwen2.5:14b")
+            self.assertEqual(active_dev, "cuda")
+
+            models_payload = asyncio.run(list_models())
+            by_stage = {m["stage"]: m for m in models_payload["models"]}
+            self.assertEqual(by_stage["RAG Tutor LLM"]["name"], "qwen2.5:14b")
+            self.assertIn("cuda", by_stage["RAG Embeddings"]["runtime"])
+        finally:
+            if prev_slm is None:
+                os.environ.pop("PIANO_AI_OLLAMA_MODEL", None)
+            else:
+                os.environ["PIANO_AI_OLLAMA_MODEL"] = prev_slm
+            if prev_dev is None:
+                os.environ.pop("PIANO_AI_EMBEDDING_DEVICE", None)
+            else:
+                os.environ["PIANO_AI_EMBEDDING_DEVICE"] = prev_dev
+            apply_cli_args(parser.parse_args([]))
+
+
+if __name__ == "__main__":
+    unittest.main()
