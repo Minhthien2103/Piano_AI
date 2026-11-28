@@ -6,7 +6,7 @@ import shutil
 import xml.etree.ElementTree as ET
 
 class AudiverisRunner:
-    def __init__(self, output_dir="data/raw_musicxml"):
+    def __init__(self, output_dir="data/piano_sheet/raw_musicxml"):
         self.output_dir = output_dir
         os.makedirs(self.output_dir, exist_ok=True)
 
@@ -142,12 +142,12 @@ class AudiverisRunner:
 if __name__ == "__main__":
     import time
     
-    TEST_INPUT_PDF = "data/pdf/River-flows-in-you.pdf"
+    TEST_INPUT_PDF = "data/piano_sheet/pdf/River-flows-in-you.pdf"
     
     print(f"--- Testing AudiverisRunner on {TEST_INPUT_PDF} ---")
     start = time.time()
     
-    runner = AudiverisRunner(output_dir="data/raw_musicxml")
+    runner = AudiverisRunner(output_dir="data/piano_sheet/raw_musicxml")
     try:
         output_file = runner.process_image(TEST_INPUT_PDF)
         print(f"Success! Time taken: {time.time() - start:.2f} seconds")

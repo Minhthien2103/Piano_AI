@@ -2,6 +2,10 @@ import streamlit as st
 import tempfile
 import os
 import sys
+
+# Forcefully remove legacy keras flag if it's lingering in the environment
+os.environ.pop("TF_USE_LEGACY_KERAS", None)
+
 import streamlit.components.v1 as components
 
 # Add project root to Python path
@@ -123,7 +127,7 @@ if phase == "Final Pipeline":
                         with tempfile.TemporaryDirectory() as tmp_dir:
                             # Case 1: MusicXML
                             if len(uploaded_files) == 1 and uploaded_files[0].name.lower().endswith(('.xml', '.musicxml', '.mxl')):
-                                final_out_dir = os.path.join(os.getcwd(), "data", "raw_musicxml")
+                                final_out_dir = os.path.join(os.getcwd(), "data", "piano_sheet", "raw_musicxml")
                                 os.makedirs(final_out_dir, exist_ok=True)
                                 musicxml_path = os.path.join(final_out_dir, uploaded_files[0].name)
                                 
@@ -176,20 +180,11 @@ if phase == "Final Pipeline":
                                     for f in raw_images:
                                         img = Image.open(io.BytesIO(f.getvalue())).convert('RGB')
                                         
-                                        # Step 1: Boost contrast and sharpness
-                                        img = ImageEnhance.Contrast(img).enhance(1.5)
-                                        img = ImageEnhance.Sharpness(img).enhance(1.5)
+                                        # Step 1: Boost contrast and sharpness slightly to help Audiveris
+                                        img = ImageEnhance.Contrast(img).enhance(1.2)
+                                        img = ImageEnhance.Sharpness(img).enhance(1.2)
                                         
-                                        # Step 2: Adaptive binarization — converts gray anti-aliasing to pure B&W.
-                                        # This is the most impactful step for dense sheets with many accidentals/stacked chords.
-                                        gray = img.convert('L')
-                                        # Use a simple global threshold at the midpoint (127).
-                                        # For scanned sheets this works well; Otsu-like would need numpy.
-                                        threshold = 140  # slightly above midpoint: ink = dark, paper = light
-                                        binary = gray.point(lambda p: 255 if p > threshold else 0, mode='L')
-                                        img = binary.convert('RGB')
-                                        
-                                        # Step 3: Cap resolution (Audiveris crashes > 18MP or fails < 4MP)
+                                        # Step 2: Cap resolution (Audiveris crashes > 18MP or fails < 4MP)
                                         pixels = img.width * img.height
                                         if pixels > 18000000:
                                             scale = (18000000 / pixels) ** 0.5
@@ -218,7 +213,7 @@ if phase == "Final Pipeline":
                         chunks = parser.parse_to_chunks(musicxml_path)
                         embedder = DocumentEmbedder()
                         vector_store = embedder.embed_chunks(chunks)
-                        chatbot = MusicTutorChatbot(model_name="llama3")
+                        chatbot = MusicTutorChatbot(model_name="qwen2.5:7b")
                         st.session_state.qa_chain = chatbot.get_qa_chain(vector_store)
                         st.session_state.chatbot = chatbot
 
@@ -264,47 +259,64 @@ if phase == "Final Pipeline":
             
             # Practice mode snippet
             st.markdown("---")
-            st.markdown("### 🎤 Practice Mode")
-            st.caption("Record yourself playing a measure and upload it to check your notes.")
+            st.markdown("### 🎤 Practice Mode (Auto Score Following)")
+            st.caption("Record yourself playing a measure. The AI will automatically detect which measure you played and grade you!")
             
-            col_measure, col_upload = st.columns([1, 2])
-            with col_measure:
-                all_measures = sorted(set(n["measure"] for n in roll_data["notes"]))
-                min_measure = min((m for m in all_measures if m > 0), default=1)
-                max_measure = max(all_measures) if all_measures else 1
-                max_measure = max(max_measure, min_measure)
-                target_measure = st.number_input(
-                    "Target measure",
-                    min_value=int(min_measure),
-                    max_value=int(max_measure),
-                    value=int(min_measure),
-                    step=1,
-                    key="final_target_measure"
-                )
+            col_up2, col_rec2 = st.columns(2)
+            with col_up2:
+                practice_audio = st.file_uploader("Upload Audio/Video", type=["wav", "mp3", "m4a", "mp4", "ogg", "flac"], key="final_practice_audio")
+            with col_rec2:
+                from streamlit_mic_recorder import mic_recorder
+                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                recorded_practice = mic_recorder(start_prompt="🔴 Record", stop_prompt="⏹️ Stop", key='recorder_final')
 
-            with col_upload:
-                practice_audio = st.file_uploader(
-                    "Upload WAV of your attempt",
-                    type=["wav"],
-                    key="final_practice_audio"
-                )
-
+            audio_bytes = None
+            
             if practice_audio is not None:
-                with st.spinner("Detecting your notes..."):
-                    from src.audio.pitch_tracker import PitchTracker
+                audio_bytes = practice_audio.read()
+            elif recorded_practice is not None:
+                audio_bytes = recorded_practice['bytes']
 
-                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                        tmp.write(practice_audio.read())
-                        tmp_audio_path = tmp.name
+            if audio_bytes is not None:
+                with st.spinner("Detecting your notes and aligning with the score..."):
+                    from src.audio.pitch_tracker import PitchTracker
+                    from src.audio.score_follower import ScoreFollower
+                    from pydub import AudioSegment
+
+                    # Determine file extension if uploaded
+                    ext = ".wav"
+                    if practice_audio is not None:
+                        ext = os.path.splitext(practice_audio.name)[1].lower()
+
+                    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp_in:
+                        tmp_in.write(audio_bytes)
+                        tmp_in_path = tmp_in.name
+                        
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_out:
+                        tmp_out_path = tmp_out.name
 
                     try:
-                        tracker = PitchTracker(sr=22050)
-                        detected = tracker.detect_from_file(tmp_audio_path)
+                        # Automatically convert any media format (mp4, m4a, mp3, etc) to WAV
+                        audio_seg = AudioSegment.from_file(tmp_in_path)
+                        audio_seg.export(tmp_out_path, format="wav")
+                        
+                        tracker = PitchTracker()
+                        detected = tracker.detect_from_file(tmp_out_path)
+                        
+                        follower = ScoreFollower()
+                        target_measure = follower.find_target_measure(detected, roll_data)
+                        
                     except Exception as e:
                         st.error(f"Detection failed: {e}")
                         detected = []
+                        target_measure = 1
                     finally:
-                        os.remove(tmp_audio_path)
+                        if os.path.exists(tmp_in_path):
+                            os.remove(tmp_in_path)
+                        if os.path.exists(tmp_out_path):
+                            os.remove(tmp_out_path)
+                        
+                st.info(f"🎯 **Auto-detected Measure {target_measure}**")
 
                 # Expected notes for target measure
                 expected_notes = set()
@@ -361,24 +373,42 @@ if phase == "Final Pipeline":
 
 elif phase == "Phase 3: Real-Time Pitch (Beta)":
     st.header("🎤 Phase 3: Real-Time Pitch Tracker")
-    st.caption("Upload a WAV file of a piano recording to detect the exact notes played.")
+    st.caption("Upload a WAV file or record your piano directly to detect the exact notes played.")
 
-    uploaded_audio = st.file_uploader("Upload WAV file", type=["wav"])
+    from streamlit_mic_recorder import mic_recorder
+    
+    col_up, col_rec = st.columns(2)
+    with col_up:
+        uploaded_audio = st.file_uploader("Upload WAV file", type=["wav"])
+    with col_rec:
+        st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+        recorded_audio = mic_recorder(start_prompt="🔴 Start Recording", stop_prompt="⏹️ Stop Recording", key='recorder')
+
+    audio_bytes = None
+    audio_name = None
     
     if uploaded_audio is not None:
-        if "processed_audio" not in st.session_state or st.session_state.processed_audio != uploaded_audio.name:
+        audio_bytes = uploaded_audio.getvalue()
+        audio_name = uploaded_audio.name
+    elif recorded_audio is not None:
+        audio_bytes = recorded_audio['bytes']
+        # Use a unique name based on id so we re-process when a new recording is made
+        audio_name = f"recorded_audio_{recorded_audio['id']}.wav"
+    
+    if audio_bytes is not None:
+        if "processed_audio" not in st.session_state or st.session_state.processed_audio != audio_name:
             with st.spinner("Running pitch detection... this might take a moment"):
                 from src.audio.pitch_tracker import PitchTracker
                 
                 with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                    tmp.write(uploaded_audio.getvalue())
+                    tmp.write(audio_bytes)
                     tmp_audio_path = tmp.name
                 
                 try:
-                    tracker = PitchTracker(sr=22050)
+                    tracker = PitchTracker()
                     detected = tracker.detect_from_file(tmp_audio_path)
                     st.session_state.detected_notes = detected
-                    st.session_state.processed_audio = uploaded_audio.name
+                    st.session_state.processed_audio = audio_name
                 except Exception as e:
                     st.error(f"Detection failed: {e}")
                     st.session_state.detected_notes = []

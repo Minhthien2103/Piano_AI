@@ -4,7 +4,7 @@ import shutil
 import music21
 
 class OemerRunner:
-    def __init__(self, output_dir="data/raw_musicxml", env_name="oemer_env"):
+    def __init__(self, output_dir="data/piano_sheet/raw_musicxml", env_name="oemer_env"):
         self.output_dir = output_dir
         self.env_name = env_name
         os.makedirs(self.output_dir, exist_ok=True)
@@ -75,15 +75,15 @@ if __name__ == "__main__":
     import time
     
     test_images = [
-        "data/image/Mo_1.jpg",
-        "data/image/Mo_2.jpg",
-        "data/image/Mo_3.jpg"
+        "data/piano_sheet/image/Mo_1.jpg",
+        "data/piano_sheet/image/Mo_2.jpg",
+        "data/piano_sheet/image/Mo_3.jpg"
     ]
     
     print(f"--- Testing OemerRunner on {len(test_images)} images ---")
     start = time.time()
     
-    runner = OemerRunner(output_dir="data/raw_musicxml")
+    runner = OemerRunner(output_dir="data/piano_sheet/raw_musicxml")
     try:
         output_file = runner.process_images(test_images, base_name="Mo_Test")
         print(f"Success! Time taken: {time.time() - start:.2f} seconds")

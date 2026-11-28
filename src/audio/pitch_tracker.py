@@ -1,101 +1,122 @@
 import numpy as np
 import librosa
-from scipy.signal import find_peaks
+from basic_pitch.inference import predict
+from basic_pitch import ICASSP_2022_MODEL_PATH
+import os
+import tempfile
+import soundfile as sf
 
 class PitchTracker:
     """
-    Experimental acoustic pitch tracker using Constant-Q Transform and peak detection.
-    Optimized for polyphonic piano detection (chords and intervals).
+    Acoustic pitch tracker using Spotify's basic-pitch neural network.
+    Provides high-accuracy polyphonic piano detection with timestamps.
     """
     
-    def __init__(self, sr=22050, hop_length=512, fmin='C1', n_bins=84):
-        self.sr = sr
-        self.hop_length = hop_length
-        self.fmin_hz = librosa.note_to_hz(fmin)
-        self.n_bins = n_bins
+    def __init__(self):
+        # basic-pitch automatically handles parameters internally
+        pass
 
-    def _compute_cqt(self, y: np.ndarray) -> np.ndarray:
-        """Compute the CQT magnitude spectrogram."""
-        C = librosa.cqt(y, sr=self.sr, hop_length=self.hop_length, 
-                        n_bins=self.n_bins, fmin=self.fmin_hz)
-        return np.abs(C)
-
-    def _filter_harmonics(self, notes: list[dict], tolerance_semitones=1.0) -> list[dict]:
-        """Remove notes that are likely harmonics of stronger fundamentals."""
-        if len(notes) <= 1:
-            return notes
-        
-        fundamentals = [notes[0]]  # Strongest note is always kept
-        
-        for candidate in notes[1:]:
-            is_harmonic = False
-            for fundamental in fundamentals:
-                # Check if candidate is a harmonic (2nd, 3rd, 4th, 5th)
-                for harmonic_ratio in [2, 3, 4, 5]:
-                    expected_midi = fundamental['midi'] + 12 * np.log2(harmonic_ratio)
-                    if abs(candidate['midi'] - expected_midi) <= tolerance_semitones:
-                        is_harmonic = True
-                        break
-                if is_harmonic:
-                    break
-            
-            if not is_harmonic:
-                fundamentals.append(candidate)
-        
-        return fundamentals
-
-    def detect_notes(self, y: np.ndarray, threshold_ratio=0.15) -> list[dict]:
+    def detect_notes(self, y: np.ndarray, sr: int = 22050) -> list[dict]:
         """
-        Detect notes from an audio array.
-        Returns: [{'note': 'C4', 'midi': 60, 'confidence': 0.85}, ...]
+        Detect notes from an audio array by temporarily saving to a file.
+        Returns: [{'note': 'C4', 'midi': 60, 'confidence': 0.85, 'start_time': 0.1, 'end_time': 0.5}, ...]
         """
         if len(y) == 0:
             return []
             
-        cqt_mag = self._compute_cqt(y)
-        
-        # Average over time to get overall spectral profile
-        spectral_profile = np.mean(cqt_mag, axis=1)
-        if np.max(spectral_profile) == 0:
-            return []
+        # basic-pitch's predict() expects a file path. 
+        # We write the numpy array to a temporary WAV file.
+        with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as tmp:
+            tmp_path = tmp.name
             
-        # Normalize
-        spectral_profile = spectral_profile / np.max(spectral_profile)
-        
-        # Find peaks (min_distance=3 bins ≈ 3 semitones to avoid adjacent smearing)
-        peaks, _ = find_peaks(
-            spectral_profile, 
-            height=threshold_ratio, 
-            distance=3,
-            prominence=0.05
-        )
-        
-        if len(peaks) == 0:
-            return []
-        
-        cqt_freqs = librosa.cqt_frequencies(n_bins=self.n_bins, fmin=self.fmin_hz)
-        
-        results = []
-        for peak_idx in peaks:
-            freq = cqt_freqs[peak_idx]
-            note = librosa.hz_to_note(freq)
-            midi = librosa.hz_to_midi(freq)
-            confidence = spectral_profile[peak_idx]
-            
-            results.append({
-                'note': note,
-                'midi': round(float(midi)),
-                'freq': float(freq),
-                'confidence': float(confidence)
-            })
-        
-        # Sort by confidence (descending)
-        results.sort(key=lambda x: x['confidence'], reverse=True)
-        
-        # Filter harmonic overtones to isolate fundamentals
-        return self._filter_harmonics(results)
+        try:
+            sf.write(tmp_path, y, sr)
+            return self.detect_from_file(tmp_path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
 
     def detect_from_file(self, file_path: str) -> list[dict]:
-        """Convenience method to load a file and detect notes."""
-        y, _ = librosa.load(file_path, sr=self.sr)
-        return self.detect_notes(y)
+        """Load a file and detect notes using basic-pitch."""
+        # Run inference
+        model_output, midi_data, note_events = predict(
+            file_path,
+            ICASSP_2022_MODEL_PATH,
+            onset_threshold=0.6,
+            frame_threshold=0.5,
+            minimum_note_length=100,  # ms (ignore very short ghost notes)
+        )
+        
+        results = []
+        for note in note_events:
+            start_time = note[0]
+            end_time = note[1]
+            pitch_midi = note[2]
+            amplitude = note[3]
+            
+            # Map MIDI to note name (e.g. 60 -> C4)
+            note_name = librosa.midi_to_note(pitch_midi)
+            freq = librosa.midi_to_hz(pitch_midi)
+            
+            results.append({
+                'note': note_name,
+                'midi': pitch_midi,
+                'freq': float(freq),
+                'confidence': float(amplitude),
+                'start_time': float(start_time),
+                'end_time': float(end_time)
+            })
+            
+        # Sort by start_time so they are chronological
+        results.sort(key=lambda x: x['start_time'])
+        
+        return results
+
+if __name__ == "__main__":
+    import glob
+    
+    # Path to test_audio directory relative to this script
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    test_audio_dir = os.path.abspath(os.path.join(current_dir, "../../data/test_audio"))
+    
+    if not os.path.exists(test_audio_dir):
+        print(f"Test audio directory not found: {test_audio_dir}")
+        exit(1)
+        
+    wav_files = glob.glob(os.path.join(test_audio_dir, "*.wav"))
+    if not wav_files:
+        print(f"No WAV files found in {test_audio_dir}")
+        exit(1)
+        
+    print(f"Found {len(wav_files)} WAV files. Running basic-pitch detection...")
+    
+    tracker = PitchTracker()
+    report_path = os.path.join(test_audio_dir, "basic_pitch_report.txt")
+    
+    with open(report_path, "w", encoding="utf-8") as report:
+        report.write("basic-pitch Detection Report\n")
+        report.write("============================\n\n")
+        
+        for wav_file in sorted(wav_files):
+            file_name = os.path.basename(wav_file)
+            print(f"Processing {file_name}...")
+            
+            report.write(f"File: {file_name}\n")
+            
+            try:
+                detected_notes = tracker.detect_from_file(wav_file)
+                if not detected_notes:
+                    report.write("  -> No notes detected.\n")
+                else:
+                    for n in detected_notes:
+                        note = n['note']
+                        conf = n['confidence']
+                        start = n['start_time']
+                        end = n['end_time']
+                        report.write(f"  -> {note:3s} (MIDI {n['midi']:2d}) | Conf: {conf:.2f} | Time: {start:.2f}s - {end:.2f}s\n")
+            except Exception as e:
+                report.write(f"  -> Error processing: {e}\n")
+                
+            report.write("\n")
+            
+    print(f"Done! Report saved to {report_path}")

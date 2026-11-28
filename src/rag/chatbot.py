@@ -4,7 +4,7 @@ from langchain.chains import create_retrieval_chain
 from langchain.chains.combine_documents import create_stuff_documents_chain
 
 class MusicTutorChatbot:
-    def __init__(self, model_name="llama3"):
+    def __init__(self, model_name="qwen2.5:7b"):
         self.llm = ChatOllama(model=model_name, temperature=0.2)
         
         system_prompt = (
@@ -12,7 +12,8 @@ class MusicTutorChatbot:
             "Use the provided context, which contains structural information about a piece of sheet music, "
             "to answer the user's question accurately. "
             "If the answer is not in the context, use your general music theory knowledge but mention that "
-            "it is not explicitly in the current score. Keep your answers concise, helpful, and encouraging.\n\n"
+            "it is not explicitly in the current score. Keep your answers concise, helpful, and encouraging. "
+            "IMPORTANT: Always answer in the exact same language as the user's question.    \n\n"
             "Context: {context}\n\n"
             "Question: {input}"
         )

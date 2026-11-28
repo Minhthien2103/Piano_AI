@@ -52,9 +52,9 @@ def evaluate_omr(ground_truth_path, test_path, model_name):
     print(f"F1 Score:  {f1_score:.2f}")
 
 if __name__ == "__main__":
-    GT_FILE = "data/raw_musicxml/River-flows-in-you.musicxml"
-    AUDIVERIS_FILE = "data/raw_musicxml/River-flows-in-you_audiveris.musicxml"
-    CLARITY_FILE = "data/raw_musicxml/River-flows-in-you_clarity.musicxml"
+    GT_FILE = "data/piano_sheet/raw_musicxml/River-flows-in-you.musicxml"
+    AUDIVERIS_FILE = "data/piano_sheet/raw_musicxml/River-flows-in-you_audiveris.musicxml"
+    CLARITY_FILE = "data/piano_sheet/raw_musicxml/River-flows-in-you_clarity.musicxml"
     
     if not os.path.exists(GT_FILE):
         print(f"Ground truth file missing: {GT_FILE}")

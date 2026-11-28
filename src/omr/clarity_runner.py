@@ -2,7 +2,7 @@ import os
 import subprocess
 
 class ClarityOMRRunner:
-    def __init__(self, output_dir="data/raw_musicxml", fast_mode=True):
+    def __init__(self, output_dir="data/piano_sheet/raw_musicxml", fast_mode=True):
         self.output_dir = output_dir
         self.fast_mode = fast_mode
         self.clarity_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "Clarity-OMR"))
@@ -52,12 +52,12 @@ class ClarityOMRRunner:
 if __name__ == "__main__":
     import time
     
-    TEST_INPUT_PDF = "data/pdf/River-flows-in-you.pdf"
+    TEST_INPUT_PDF = "data/piano_sheet/pdf/River-flows-in-you.pdf"
     
     print(f"--- Testing ClarityOMRRunner on {TEST_INPUT_PDF} ---")
     start = time.time()
     
-    runner = ClarityOMRRunner(output_dir="data/raw_musicxml", fast_mode=True)
+    runner = ClarityOMRRunner(output_dir="data/piano_sheet/raw_musicxml", fast_mode=True)
     try:
         output_file = runner.process_image(TEST_INPUT_PDF)
         print(f"Success! Time taken: {time.time() - start:.2f} seconds")
