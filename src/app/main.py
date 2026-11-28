@@ -2,6 +2,10 @@ import streamlit as st
 import tempfile
 import os
 import sys
+
+# Forcefully remove legacy keras flag if it's lingering in the environment
+os.environ.pop("TF_USE_LEGACY_KERAS", None)
+
 import streamlit.components.v1 as components
 
 # Add project root to Python path
@@ -176,20 +180,11 @@ if phase == "Final Pipeline":
                                     for f in raw_images:
                                         img = Image.open(io.BytesIO(f.getvalue())).convert('RGB')
                                         
-                                        # Step 1: Boost contrast and sharpness
-                                        img = ImageEnhance.Contrast(img).enhance(1.5)
-                                        img = ImageEnhance.Sharpness(img).enhance(1.5)
+                                        # Step 1: Boost contrast and sharpness slightly to help Audiveris
+                                        img = ImageEnhance.Contrast(img).enhance(1.2)
+                                        img = ImageEnhance.Sharpness(img).enhance(1.2)
                                         
-                                        # Step 2: Adaptive binarization — converts gray anti-aliasing to pure B&W.
-                                        # This is the most impactful step for dense sheets with many accidentals/stacked chords.
-                                        gray = img.convert('L')
-                                        # Use a simple global threshold at the midpoint (127).
-                                        # For scanned sheets this works well; Otsu-like would need numpy.
-                                        threshold = 140  # slightly above midpoint: ink = dark, paper = light
-                                        binary = gray.point(lambda p: 255 if p > threshold else 0, mode='L')
-                                        img = binary.convert('RGB')
-                                        
-                                        # Step 3: Cap resolution (Audiveris crashes > 18MP or fails < 4MP)
+                                        # Step 2: Cap resolution (Audiveris crashes > 18MP or fails < 4MP)
                                         pixels = img.width * img.height
                                         if pixels > 18000000:
                                             scale = (18000000 / pixels) ** 0.5
@@ -269,7 +264,7 @@ if phase == "Final Pipeline":
             
             col_up2, col_rec2 = st.columns(2)
             with col_up2:
-                practice_audio = st.file_uploader("Upload WAV", type=["wav"], key="final_practice_audio")
+                practice_audio = st.file_uploader("Upload Audio/Video", type=["wav", "mp3", "m4a", "mp4", "ogg", "flac"], key="final_practice_audio")
             with col_rec2:
                 from streamlit_mic_recorder import mic_recorder
                 st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
@@ -286,14 +281,27 @@ if phase == "Final Pipeline":
                 with st.spinner("Detecting your notes and aligning with the score..."):
                     from src.audio.pitch_tracker import PitchTracker
                     from src.audio.score_follower import ScoreFollower
+                    from pydub import AudioSegment
 
-                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                        tmp.write(audio_bytes)
-                        tmp_audio_path = tmp.name
+                    # Determine file extension if uploaded
+                    ext = ".wav"
+                    if practice_audio is not None:
+                        ext = os.path.splitext(practice_audio.name)[1].lower()
+
+                    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp_in:
+                        tmp_in.write(audio_bytes)
+                        tmp_in_path = tmp_in.name
+                        
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_out:
+                        tmp_out_path = tmp_out.name
 
                     try:
+                        # Automatically convert any media format (mp4, m4a, mp3, etc) to WAV
+                        audio_seg = AudioSegment.from_file(tmp_in_path)
+                        audio_seg.export(tmp_out_path, format="wav")
+                        
                         tracker = PitchTracker()
-                        detected = tracker.detect_from_file(tmp_audio_path)
+                        detected = tracker.detect_from_file(tmp_out_path)
                         
                         follower = ScoreFollower()
                         target_measure = follower.find_target_measure(detected, roll_data)
@@ -303,7 +311,10 @@ if phase == "Final Pipeline":
                         detected = []
                         target_measure = 1
                     finally:
-                        os.remove(tmp_audio_path)
+                        if os.path.exists(tmp_in_path):
+                            os.remove(tmp_in_path)
+                        if os.path.exists(tmp_out_path):
+                            os.remove(tmp_out_path)
                         
                 st.info(f"🎯 **Auto-detected Measure {target_measure}**")
 

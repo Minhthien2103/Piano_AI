@@ -1,6 +1,5 @@
 import numpy as np
-from fastdtw import fastdtw
-from scipy.spatial.distance import euclidean
+import librosa
 
 class ScoreFollower:
     """
@@ -49,13 +48,18 @@ class ScoreFollower:
             if len(m_sequence) == 0:
                 continue
                 
-            # Compute alignment distance
-            # fastdtw returns the distance and the optimal warp path
-            distance, path = fastdtw(detected_sequence, m_sequence, dist=euclidean)
+            # Compute alignment distance using librosa (iterative, avoids RecursionError on long sequences)
+            # librosa expects shape (features, time) -> (1, N)
+            X = detected_sequence.reshape(1, -1)
+            Y = m_sequence.reshape(1, -1)
+            
+            # Returns cumulative cost matrix D and warp path wp
+            D, wp = librosa.sequence.dtw(X, Y, metric='euclidean')
+            distance = D[-1, -1]
             
             # Normalize distance by the length of the sequences so longer measures aren't penalized
             # Length of path is a good normalization factor for DTW
-            normalized_distance = distance / len(path)
+            normalized_distance = distance / len(wp)
             
             if normalized_distance < min_distance:
                 min_distance = normalized_distance
