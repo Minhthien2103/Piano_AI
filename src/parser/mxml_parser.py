@@ -345,10 +345,6 @@ class MusicXMLParser:
                     if element.isNote:
                         midi_val = int(element.pitch.midi)
                         note_str = element.nameWithOctave
-                        if fix_omr_lh_octave and part_idx == 1 and element.pitch.octave is not None:
-                            shifted = music21.pitch.Pitch(midi=max(21, midi_val - 24))
-                            midi_val = int(shifted.midi)
-                            note_str = shifted.nameWithOctave
                         notes.append({
                             "note": note_str,
                             "midi": midi_val,
@@ -361,10 +357,6 @@ class MusicXMLParser:
                         for n in element.notes:
                             midi_val = int(n.pitch.midi)
                             note_str = n.nameWithOctave
-                            if fix_omr_lh_octave and part_idx == 1 and n.pitch.octave is not None:
-                                shifted = music21.pitch.Pitch(midi=max(21, midi_val - 24))
-                                midi_val = int(shifted.midi)
-                                note_str = shifted.nameWithOctave
                             notes.append({
                                 "note": note_str,
                                 "midi": midi_val,
@@ -377,6 +369,10 @@ class MusicXMLParser:
                     end_beat = start_beat + duration_beats
                     if end_beat > total_beats:
                         total_beats = end_beat
+
+        if fix_omr_lh_octave:
+            from src.omr.postprocessor import fix_roll_notes_lh_octave
+            notes = fix_roll_notes_lh_octave(notes)
 
         return {
             "notes": notes,
