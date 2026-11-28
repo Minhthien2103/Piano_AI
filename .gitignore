@@ -1,6 +1,6 @@
 # Data & Artifacts
-data/pdf/*
-data/raw_musicxml/*
+data/piano_sheet/pdf/*
+data/piano_sheet/raw_musicxml/*
 data/processed_abc/*
 data/vector_db/*
 !data/**/.gitkeep
@@ -24,3 +24,6 @@ env/
 .DS_Store
 
 data/
+# Harness core maintenance binary
+scripts/bin/harness
+scripts/bin/harness.exe

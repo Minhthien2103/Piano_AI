@@ -127,7 +127,7 @@ if phase == "Final Pipeline":
                         with tempfile.TemporaryDirectory() as tmp_dir:
                             # Case 1: MusicXML
                             if len(uploaded_files) == 1 and uploaded_files[0].name.lower().endswith(('.xml', '.musicxml', '.mxl')):
-                                final_out_dir = os.path.join(os.getcwd(), "data", "raw_musicxml")
+                                final_out_dir = os.path.join(os.getcwd(), "data", "piano_sheet", "raw_musicxml")
                                 os.makedirs(final_out_dir, exist_ok=True)
                                 musicxml_path = os.path.join(final_out_dir, uploaded_files[0].name)
                                 
