@@ -188,11 +188,13 @@ def _process_score_sync(
     fix_lh_octave: bool,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> ScoreSession:
-    from PIL import Image, ImageEnhance
+    from PIL import Image
     from src.parser.mxml_parser import MusicXMLParser
     from src.analyzer.difficulty_scorer import DifficultyScorer
     from src.analyzer.practice_advisor import PracticeAdvisor
     from src.omr.audiveris_runner import AudiverisRunner
+    from src.omr.preprocessor import preprocess_for_audiveris
+    from src.omr.postprocessor import postprocess_musicxml
 
     def _emit(current: int, total: int, message: str, percent: int) -> None:
         if progress_cb is not None:
@@ -228,29 +230,33 @@ def _process_score_sync(
             with open(input_path, "wb") as f:
                 f.write(uploaded_files[0].content)
 
-            if omr_engine == "oemer":
-                used_engine = "oemer"
-                from pdf2image import convert_from_path
-                from src.omr.oemer_runner import OemerRunner
+            if omr_engine == "homr":
+                used_engine = "homr"
+                from src.omr.homr_runner import HomrRunner
 
-                _emit(0, 1, "Đang tách các trang PDF...", 8)
-                pages = convert_from_path(input_path, dpi=200)
-                saved_paths = []
-                for idx, page in enumerate(pages):
-                    p = os.path.join(tmp_dir, f"{base_name}_page{idx + 1}.png")
-                    page.save(p, format="PNG")
-                    saved_paths.append(p)
+                runner = HomrRunner(output_dir=out_dir)
 
-                def _on_oemer_page(cur: int, tot: int) -> None:
-                    pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
-                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (Oemer Pro)...", pct)
+                try:
+                    from src.omr.pdf_utils import render_pdf_to_pngs
 
-                musicxml_path, warnings = OemerRunner(output_dir=out_dir).process_images(
-                    saved_paths,
-                    base_name,
-                    on_progress=_on_oemer_page,
-                    return_warnings=True,
-                )
+                    _emit(0, 1, "Đang tách các trang PDF...", 8)
+                    saved_paths = render_pdf_to_pngs(input_path, tmp_dir, base_name, dpi=200)
+                    tot_pages = len(saved_paths)
+                    _emit(0, tot_pages, f"Đang khởi chạy HOMR GPU ({tot_pages} trang)...", 12)
+
+                    def _on_homr_pdf_page(cur: int, tot: int) -> None:
+                        pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
+                        _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (HOMR GPU)...", pct)
+
+                    musicxml_path, warnings = runner.process_images(
+                        saved_paths,
+                        base_name,
+                        on_progress=_on_homr_pdf_page,
+                        return_warnings=True,
+                    )
+                except RuntimeError:
+                    _emit(1, 1, "Đang đọc PDF bằng HOMR GPU...", 25)
+                    musicxml_path = runner.process_pdf(input_path, base_name=base_name)
             else:
                 used_engine = "audiveris"
                 _emit(1, 1, "Đang khởi chạy Audiveris trên PDF...", 10)
@@ -263,7 +269,7 @@ def _process_score_sync(
                     input_path, on_progress=_on_aud_pdf_page
                 )
 
-        # Case 3: Single or multi-page images (processed page-by-page for both engines)
+        # Case 3: Single or multi-page images (processed page-by-page for all engines)
         else:
             raw_images = [f for f in uploaded_files if not f.filename.lower().endswith(".pdf")]
             if not raw_images:
@@ -272,10 +278,11 @@ def _process_score_sync(
             total_imgs = len(raw_images)
             _emit(0, total_imgs, f"Đang chuẩn bị {total_imgs} trang ảnh...", 8)
 
-            if omr_engine == "oemer":
-                used_engine = "oemer"
-                from src.omr.oemer_runner import OemerRunner
+            if omr_engine == "homr":
+                used_engine = "homr"
+                from src.omr.homr_runner import HomrRunner
 
+                runner = HomrRunner(output_dir=out_dir)
                 saved_paths = []
                 for i, f in enumerate(raw_images, start=1):
                     img = Image.open(io.BytesIO(f.content)).convert("RGB")
@@ -283,14 +290,14 @@ def _process_score_sync(
                     img.save(p, format="PNG")
                     saved_paths.append(p)
 
-                def _on_oemer_img_page(cur: int, tot: int) -> None:
+                def _on_homr_img_page(cur: int, tot: int) -> None:
                     pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
-                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (Oemer Pro)...", pct)
+                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (HOMR GPU)...", pct)
 
-                musicxml_path, warnings = OemerRunner(output_dir=out_dir).process_images(
+                musicxml_path, warnings = runner.process_images(
                     saved_paths,
                     base_name,
-                    on_progress=_on_oemer_img_page,
+                    on_progress=_on_homr_img_page,
                     return_warnings=True,
                 )
             else:
@@ -298,22 +305,7 @@ def _process_score_sync(
                 saved_paths = []
                 for i, f in enumerate(raw_images, start=1):
                     img = Image.open(io.BytesIO(f.content)).convert("RGB")
-                    img = ImageEnhance.Contrast(img).enhance(1.2)
-                    img = ImageEnhance.Sharpness(img).enhance(1.2)
-
-                    pixels = img.width * img.height
-                    if pixels > 18_000_000:
-                        scale = (18_000_000 / pixels) ** 0.5
-                        img = img.resize(
-                            (int(img.width * scale), int(img.height * scale)),
-                            Image.Resampling.LANCZOS,
-                        )
-                    elif pixels < 4_000_000:
-                        scale = (8_000_000 / pixels) ** 0.5
-                        img = img.resize(
-                            (int(img.width * scale), int(img.height * scale)),
-                            Image.Resampling.LANCZOS,
-                        )
+                    img = preprocess_for_audiveris(img)
 
                     p = os.path.join(tmp_dir, f"{base_name}_p{i}.png")
                     img.save(p, format="PNG", dpi=(300, 300))
@@ -329,6 +321,29 @@ def _process_score_sync(
                     on_progress=_on_aud_img_page,
                     return_warnings=True,
                 )
+
+    _emit(1, 1, "Đang hậu kiểm MusicXML & hiệu chỉnh khóa tay trái...", 86)
+
+    if musicxml_path.lower().endswith((".xml", ".musicxml")):
+        try:
+            target_xml_out = (
+                os.path.join(out_dir, f"{base_name}_fixed.musicxml")
+                if used_engine == "musicxml"
+                else musicxml_path
+            )
+            post_report = postprocess_musicxml(
+                musicxml_path,
+                output_path=target_xml_out,
+                fix_lh_guard=fix_lh_octave,
+                sync_keys=True,
+                filter_outliers=True,
+                only_write_if_modified=(used_engine == "musicxml"),
+            )
+            if post_report["modified"]:
+                musicxml_path = post_report["output_path"]
+                warnings.extend(post_report["messages"])
+        except Exception:
+            pass
 
     _emit(1, 1, "Đang phân tích độ khó & dựng Piano Roll...", 88)
 
@@ -534,11 +549,12 @@ async def process_score(request: Request):
     if prev_id:
         _SESSIONS.pop(prev_id, None)
 
-    omr_engine = fields.get("omr_engine", "audiveris").strip().lower()
-    if omr_engine not in ("audiveris", "oemer"):
-        omr_engine = "audiveris"
+    omr_engine = fields.get("omr_engine", "homr").strip().lower()
+    if omr_engine not in ("homr", "audiveris"):
+        omr_engine = "homr"
 
-    fix_lh_octave = fields.get("fix_lh_octave", "false").lower() == "true"
+    default_fix = "true" if omr_engine == "audiveris" else "false"
+    fix_lh_octave = fields.get("fix_lh_octave", default_fix).lower() == "true"
 
     accept = request.headers.get("accept", "")
     if "application/x-ndjson" in accept:

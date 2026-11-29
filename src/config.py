@@ -11,6 +11,10 @@ RAW_MUSICXML_DIR = os.getenv(
     "PIANO_AI_RAW_MUSICXML_DIR",
     os.path.join(DATA_DIR, "piano_sheet", "raw_musicxml"),
 )
+BENCHMARK_DIR = os.getenv(
+    "PIANO_AI_BENCHMARK_DIR",
+    os.path.join(DATA_DIR, "piano_sheet", "benchmark"),
+)
 
 # --- Stage 1: Optical Music Recognition (OMR) ---
 AUDIVERIS_DEFAULT_WIN = r"C:\Program Files\Audiveris\Audiveris.exe"
@@ -19,15 +23,14 @@ OMR_AUDIVERIS_BIN = os.getenv(
     AUDIVERIS_DEFAULT_WIN if os.path.exists(AUDIVERIS_DEFAULT_WIN) else "Audiveris",
 )
 
-OMR_OEMER_ENV_DIR = os.getenv(
-    "PIANO_AI_OEMER_ENV_DIR",
-    r"C:\Users\Lenovo\anaconda3\envs\oemer_env",
+OMR_HOMR_ENV_DIR = os.getenv(
+    "PIANO_AI_HOMR_ENV_DIR",
+    r"C:\Users\Lenovo\anaconda3\envs\homr_env",
 )
-OMR_OEMER_EXE = os.getenv(
-    "PIANO_AI_OEMER_EXE",
-    os.path.join(OMR_OEMER_ENV_DIR, "Scripts", "oemer.exe"),
+OMR_HOMR_EXE = os.getenv(
+    "PIANO_AI_HOMR_EXE",
+    os.path.join(OMR_HOMR_ENV_DIR, "Scripts", "homr.exe"),
 )
-OMR_OEMER_LIB_BIN = os.path.join(OMR_OEMER_ENV_DIR, "Library", "bin")
 
 # --- Stage 2: RAG Embeddings & LLM Tutor ---
 EMBEDDING_MODEL_NAME = os.getenv("PIANO_AI_EMBEDDING_MODEL", "intfloat/multilingual-e5-small")
@@ -64,20 +67,20 @@ def get_pipeline_models_metadata() -> list[dict]:
     active_slm = os.getenv("PIANO_AI_OLLAMA_MODEL", OLLAMA_MODEL_NAME)
     return [
         {
-            "stage": "OMR (Fast)",
-            "name": "Audiveris CLI",
-            "kind": "Rule-based OMR",
-            "runtime": OMR_AUDIVERIS_BIN,
-            "module": "src/omr/audiveris_runner.py",
-            "notes": "Contrast/sharpness 1.2x, 4MP–18MP resolution clamp.",
+            "stage": "OMR (Default · AI GPU)",
+            "name": "HOMR (SegNet FP16 + TrOMR Transformer)",
+            "kind": "ONNX Transformer OMR (CUDA GPU)",
+            "runtime": "Conda 'homr_env' (--gpu force --no-title)",
+            "module": "src/omr/homr_runner.py",
+            "notes": "~10–15s/page on RTX GPU; strong mid-system clef/key/rhythm accuracy; clean RGB input.",
         },
         {
-            "stage": "OMR (Pro)",
-            "name": "Oemer (seg_net + symbol_net U-Net)",
-            "kind": "ONNX Deep Learning",
-            "runtime": "Isolated Conda env (oemer_env)",
-            "module": "src/omr/oemer_runner.py",
-            "notes": "Clean RGB input (200 DPI PDF rasterization); no binarization.",
+            "stage": "OMR (Fast · CPU)",
+            "name": "Audiveris CLI + Preprocessor",
+            "kind": "Rule-based OMR (CPU)",
+            "runtime": OMR_AUDIVERIS_BIN,
+            "module": "src/omr/audiveris_runner.py, src/omr/preprocessor.py",
+            "notes": "Pastel highlight/watermark cleanup, gentle contrast, 8–18MP upscale.",
         },
         {
             "stage": "Score Parser & Analyzer",

@@ -19,7 +19,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261128b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261129b" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js" defer></script>
 </head>
 
@@ -136,18 +136,62 @@
             <div class="upload-options">
               <div class="option-row">
                 <div class="option-label">
-                  <span>Bộ nhận diện OMR</span>
-                  <small id="omr-hint">Chọn Audiveris cho bản nhạc sạch, Oemer cho sheet phức tạp</small>
+                  <span>Model đọc bản nhạc</span>
                 </div>
-                <div id="omr-segmented" class="segmented" role="radiogroup" aria-label="OMR Engine">
-                  <button type="button" class="seg-btn active" data-engine="audiveris">Fast · Audiveris</button>
-                  <button type="button" class="seg-btn" data-engine="oemer">Pro · Oemer</button>
+                <div id="omr-dropdown" class="model-dropdown">
+                  <button
+                    id="omr-trigger"
+                    type="button"
+                    class="model-trigger"
+                    aria-haspopup="listbox"
+                    aria-expanded="false"
+                  >
+                    <span class="model-trigger-main">
+                      <span class="model-dot"></span>
+                      <span id="omr-selected-label">HOMR · Pro</span>
+                      <span id="omr-selected-badge" class="model-badge model-badge-accent">New</span>
+                    </span>
+                    <svg class="icon-sm model-chevron" viewBox="0 0 16 16" fill="none">
+                      <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+
+                  <div id="omr-menu" class="model-menu hidden" role="listbox" aria-label="Chọn mô hình OMR">
+                    <button
+                      type="button"
+                      class="model-option active"
+                      role="option"
+                      aria-selected="true"
+                      data-engine="homr"
+                      data-label="HOMR · Pro"
+                      data-badge="New"
+                    >
+                      <div class="model-option-head">
+                        <span class="model-option-title">HOMR · Pro</span>
+                        <span class="model-badge model-badge-accent">New</span>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      class="model-option"
+                      role="option"
+                      aria-selected="false"
+                      data-engine="audiveris"
+                      data-label="Audiveris · Free"
+                      data-badge="Old"
+                    >
+                      <div class="model-option-head">
+                        <span class="model-option-title">Audiveris · Free</span>
+                        <span class="model-badge">Old</span>
+                      </div>
+                    </button>
+                  </div>
                 </div>
               </div>
 
               <label class="checkbox-row">
-                <input id="chk-fix-lh" type="checkbox" checked />
-                <span>Tự sửa tay trái bị cao hơn tay phải (bù OMR sót khóa Fa giữa dòng)</span>
+                <input id="chk-fix-lh" type="checkbox" />
+                <span>Tự cân bằng 2 tay</span>
               </label>
             </div>
 
@@ -167,6 +211,9 @@
                 </div>
                 <div class="loading-track">
                   <div id="upload-progress-fill" class="loading-fill" style="width: 8%"></div>
+                </div>
+                <div class="loading-meta-row">
+                  <span id="upload-loading-eta" class="loading-eta tabular">About --s left</span>
                 </div>
               </div>
             </div>
@@ -234,7 +281,7 @@
               <div class="roll-controls-right">
                 <label class="bpm-control">
                   <span>BPM</span>
-                  <input id="roll-bpm" class="tabular" type="number" min="20" max="300" value="120" />
+                  <input id="roll-bpm" class="tabular" type="number" min="20" max="300" value="100" />
                 </label>
                 <div class="hand-legend" title="Phân màu tay phải / tay trái">
                   <span class="legend-item"><i class="dot dot-rh"></i>RH</span>
@@ -418,7 +465,7 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/app.js?v=20261128b"></script>
+  <script type="module" src="/static/js/app.js?v=20261129c"></script>
 </body>
 
 </html>

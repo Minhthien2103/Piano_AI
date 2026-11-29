@@ -7,7 +7,7 @@ import { PianoRollController } from "./piano_roll.js?v=20261128b";
 
 const state = {
   queuedFiles: [],
-  omrEngine: "audiveris",
+  omrEngine: "homr",
   uploadAbort: null,
   session: null, // { sessionId, filename, musicxmlName, omrEngine, rollData, analysis, ragReady, ragError }
   chatHistory: [],
@@ -44,7 +44,11 @@ const dom = {
   queuedCount: el("queued-count"),
   queuedList: el("queued-files-list"),
   btnClearQueue: el("btn-clear-queue"),
-  omrSegmented: el("omr-segmented"),
+  omrDropdown: el("omr-dropdown"),
+  omrTrigger: el("omr-trigger"),
+  omrMenu: el("omr-menu"),
+  omrSelectedLabel: el("omr-selected-label"),
+  omrSelectedBadge: el("omr-selected-badge"),
   omrHint: el("omr-hint"),
   chkFixLh: el("chk-fix-lh"),
   uploadError: el("upload-error"),
@@ -52,6 +56,7 @@ const dom = {
   uploadLoading: el("upload-loading"),
   uploadLoadingText: el("upload-loading-text"),
   uploadLoadingStep: el("upload-loading-step"),
+  uploadLoadingEta: el("upload-loading-eta"),
   uploadProgressFill: el("upload-progress-fill"),
   btnCancelProcess: el("btn-cancel-process"),
   studioWarnings: el("studio-warnings"),
@@ -252,8 +257,8 @@ function renderQueuedFiles() {
     dom.queuedWrap.classList.add("hidden");
     dom.queuedList.innerHTML = "";
     dom.btnProcessScore.disabled = true;
-    dom.omrSegmented.classList.remove("disabled");
-    dom.omrHint.textContent = "Chọn Audiveris cho bản nhạc sạch, Oemer cho sheet phức tạp";
+    dom.omrDropdown.classList.remove("disabled");
+    if (dom.omrHint) dom.omrHint.textContent = OMR_HINTS[state.omrEngine];
     return;
   }
 
@@ -262,10 +267,13 @@ function renderQueuedFiles() {
   dom.btnProcessScore.disabled = false;
 
   const directXml = isDirectMusicXMLQueue(files);
-  dom.omrSegmented.classList.toggle("disabled", directXml);
-  dom.omrHint.textContent = directXml
-    ? "File MusicXML trực tiếp — bỏ qua bước nhận diện OMR"
-    : "Chọn Audiveris cho bản nhạc sạch, Oemer cho sheet phức tạp";
+  dom.omrDropdown.classList.toggle("disabled", directXml);
+  if (directXml) closeOmrMenu();
+  if (dom.omrHint) {
+    dom.omrHint.textContent = directXml
+      ? "File MusicXML trực tiếp — bỏ qua bước nhận diện OMR"
+      : OMR_HINTS[state.omrEngine];
+  }
 
   dom.queuedList.innerHTML = "";
   files.forEach((file, idx) => {
@@ -348,14 +356,73 @@ dom.btnClearQueue.addEventListener("click", () => {
   renderQueuedFiles();
 });
 
-dom.omrSegmented.querySelectorAll(".seg-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    state.omrEngine = btn.dataset.engine;
-    dom.omrSegmented.querySelectorAll(".seg-btn").forEach((b) => {
-      b.classList.toggle("active", b === btn);
-    });
+const OMR_HINTS = {
+  homr: "HOMR (AI GPU): Transformer ~10–15s/trang, đọc nốt & đổi khóa chuẩn ~99%",
+  audiveris: "Audiveris (CPU): xử lý nhanh (~3–8s), hợp sheet in rõ nét hoặc khi không dùng GPU",
+};
+
+function closeOmrMenu() {
+  if (!dom.omrMenu || !dom.omrTrigger) return;
+  dom.omrMenu.classList.add("hidden");
+  dom.omrTrigger.setAttribute("aria-expanded", "false");
+}
+
+function toggleOmrMenu() {
+  if (!dom.omrMenu || !dom.omrTrigger || dom.omrDropdown.classList.contains("disabled")) return;
+  const isHidden = dom.omrMenu.classList.contains("hidden");
+  dom.omrMenu.classList.toggle("hidden", !isHidden);
+  dom.omrTrigger.setAttribute("aria-expanded", String(isHidden));
+}
+
+function selectOmrEngine(engineKey) {
+  state.omrEngine = engineKey;
+  dom.omrMenu.querySelectorAll(".model-option").forEach((opt) => {
+    const active = opt.dataset.engine === engineKey;
+    opt.classList.toggle("active", active);
+    opt.setAttribute("aria-selected", String(active));
+    if (active) {
+      dom.omrSelectedLabel.textContent = opt.dataset.label || engineKey;
+      dom.omrSelectedBadge.textContent = opt.dataset.badge || "";
+      dom.omrSelectedBadge.classList.toggle("model-badge-accent", engineKey === "homr");
+    }
+  });
+  if (dom.chkFixLh) {
+    dom.chkFixLh.checked = engineKey === "audiveris";
+  }
+  if (dom.omrHint && !dom.omrDropdown.classList.contains("disabled")) {
+    dom.omrHint.textContent = OMR_HINTS[engineKey] || "";
+  }
+  closeOmrMenu();
+}
+
+dom.omrTrigger?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleOmrMenu();
+});
+
+dom.omrMenu?.querySelectorAll(".model-option").forEach((opt) => {
+  opt.addEventListener("click", () => {
+    selectOmrEngine(opt.dataset.engine);
   });
 });
+
+document.addEventListener("click", (e) => {
+  if (dom.omrDropdown && !dom.omrDropdown.contains(e.target)) {
+    closeOmrMenu();
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeOmrMenu();
+});
+
+function formatEtaLabel(seconds) {
+  const sec = Math.max(1, Math.round(seconds));
+  if (sec < 60) return `About ${sec}s left`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `About ${m}m ${s}s left`;
+}
 
 dom.btnCancelProcess.addEventListener("click", () => {
   if (state.uploadAbort) {
@@ -385,7 +452,7 @@ dom.btnProcessScore.addEventListener("click", async () => {
     ? "Đang đọc file MusicXML..."
     : imgCount > 1
       ? `Đang chuẩn bị đọc trang 1/${imgCount}...`
-      : "Đang khởi tạo bộ nhận diện OMR...";
+      : "Đang khởi tạo model...";
   dom.uploadLoadingStep.textContent = !directXml && imgCount > 1 ? `0/${imgCount}` : "";
   dom.uploadProgressFill.style.width = "6%";
 
@@ -395,6 +462,28 @@ dom.btnProcessScore.addEventListener("click", async () => {
 
   const controller = new AbortController();
   state.uploadAbort = controller;
+
+  const isPdfSingle = state.queuedFiles.length === 1 && /\.pdf$/i.test(state.queuedFiles[0].name);
+  const perPageSec = state.omrEngine === "homr" ? 13 : 4;
+  const initTotalSec = directXml
+    ? 4
+    : isPdfSingle
+      ? (state.omrEngine === "homr" ? 32 : 12)
+      : Math.max(8, imgCount * perPageSec + 5);
+
+  const startedAt = performance.now();
+  let omrPhaseStart = startedAt;
+  let estEndAt = startedAt + initTotalSec * 1000;
+  let lastPercent = 6;
+  let seenPageStart = false;
+
+  const updateEtaText = () => {
+    if (!dom.uploadLoadingEta) return;
+    const remSec = Math.max(1, (estEndAt - performance.now()) / 1000);
+    dom.uploadLoadingEta.textContent = formatEtaLabel(remSec);
+  };
+  updateEtaText();
+  const etaTicker = setInterval(updateEtaText, 1000);
 
   try {
     const res = await fetch("/api/score/process", {
@@ -426,6 +515,7 @@ dom.btnProcessScore.addEventListener("click", async () => {
         if (!trimmed) continue;
         const evt = JSON.parse(trimmed);
         if (evt.type === "progress") {
+          const now = performance.now();
           if (evt.message) dom.uploadLoadingText.textContent = evt.message;
           if (evt.total && evt.total > 1 && evt.current > 0) {
             dom.uploadLoadingStep.textContent = `${evt.current}/${evt.total}`;
@@ -433,8 +523,27 @@ dom.btnProcessScore.addEventListener("click", async () => {
             dom.uploadLoadingStep.textContent = "";
           }
           if (typeof evt.percent === "number") {
-            dom.uploadProgressFill.style.width = `${Math.min(Math.max(evt.percent, 5), 98)}%`;
+            lastPercent = Math.min(Math.max(evt.percent, 5), 98);
+            dom.uploadProgressFill.style.width = `${lastPercent}%`;
           }
+
+          if (evt.current === 0 && evt.total >= 1 && !directXml) {
+            estEndAt = now + (evt.total * perPageSec + 5) * 1000;
+          } else if (evt.current === 1 && !seenPageStart) {
+            seenPageStart = true;
+            omrPhaseStart = now;
+            if (evt.total > 1) {
+              estEndAt = now + (evt.total * perPageSec + 4) * 1000;
+            }
+          } else if (evt.current >= 2 && evt.total >= evt.current && seenPageStart) {
+            const avgPerPageMs = (now - omrPhaseStart) / (evt.current - 1);
+            const pagesLeft = Math.max(0.5, evt.total - (evt.current - 1));
+            estEndAt = now + pagesLeft * avgPerPageMs + 4000;
+          } else if (lastPercent >= 86) {
+            const tailRem = lastPercent >= 95 ? 2500 : 4500;
+            estEndAt = Math.min(estEndAt, now + tailRem);
+          }
+          updateEtaText();
         } else if (evt.type === "error") {
           throw new Error(evt.detail || "Không thể xử lý bản nhạc.");
         } else if (evt.type === "result") {
@@ -448,6 +557,7 @@ dom.btnProcessScore.addEventListener("click", async () => {
     }
 
     dom.uploadProgressFill.style.width = "100%";
+    if (dom.uploadLoadingEta) dom.uploadLoadingEta.textContent = "About 0s left";
     state.queuedFiles = [];
     dom.fileInput.value = "";
     renderQueuedFiles();
@@ -457,6 +567,7 @@ dom.btnProcessScore.addEventListener("click", async () => {
       showUploadError(err.message || "Không thể xử lý bản nhạc.");
     }
   } finally {
+    clearInterval(etaTicker);
     state.uploadAbort = null;
     dom.uploadLoading.classList.add("hidden");
     dom.btnProcessScore.classList.remove("hidden");

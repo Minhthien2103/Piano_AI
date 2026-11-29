@@ -14,10 +14,10 @@ Sources: [`../../src/app/main.py`](../../src/app/main.py), [`../../src/omr/audiv
 
 ## Decision
 
-1. Offer both engines in the UI (`Fast (Audiveris)` and `Pro (Oemer)`):
-   - **Audiveris (`src/omr/audiveris_runner.py`):** Runs via Java CLI subprocess; images receive mild contrast/sharpness enhancement (`1.2x` in `src/app/main.py:184-185`) and resolution clamping between `4MP` and `18MP`.
-   - **Oemer (`src/omr/oemer_runner.py`):** Runs in an isolated `oemer_env` Conda environment invoked via direct executable subprocess with `Library\bin` injected into `PATH` for Windows CuDNN loading. Images are passed as clean RGB PNGs (with PDFs rasterized at 200 DPI via `pdf2image`) without contrast or binarization hacks.
-2. Merge multi-page / multi-movement outputs into a single MusicXML file via `music21`.
+1. Offer two isolated OMR engines in the UI (`HOMR · AI GPU` as default, and `Audiveris · Fast` as CPU fallback):
+   - **HOMR (`src/omr/homr_runner.py`):** Runs in an isolated `homr_env` Conda environment (`python=3.11`, `homr[cuda]`, `onnxruntime-gpu`) with `--gpu force --no-title` in an isolated temp directory. Images are passed as clean RGB PNGs (with PDFs rasterized at 200 DPI via `src/omr/pdf_utils.py`). Evaluated at `0.972–1.000` Global F1 on 11/12 benchmark pieces (~10–15s/page on RTX 4060).
+   - **Audiveris (`src/omr/audiveris_runner.py`):** Runs via Java CLI subprocess inside an isolated temp export directory (`-output aud_tmp`); images receive soft pastel highlight/watermark lifting and `LANCZOS` `8–18MP` normalization (`src/omr/preprocessor.py`).
+2. Merge multi-page / multi-movement outputs sequentially via pure-XML [`mxml_merge.py`](../../src/omr/mxml_merge.py) and apply [`postprocessor.py`](../../src/omr/postprocessor.py) (replaces deprecated slower `OemerRunner`).
 
 ## Alternatives Considered
 

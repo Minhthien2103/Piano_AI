@@ -15,13 +15,12 @@ Local Windows development and execution for the FastAPI web server (`src/app/mai
      ```
    - **System multimedia helpers on `PATH`:**
      - `ffmpeg`: required by `pydub.AudioSegment` when converting `.mp3`/`.m4a`/`.mp4`/`.ogg`/`.flac`/`.webm` browser mic recordings to `.wav`.
-     - `poppler`: required by `pdf2image.convert_from_path` when feeding a `.pdf` to Oemer Pro mode.
 
-2. **Isolated OMR Conda Environment (`oemer_env`) — Pro Mode only:**
-   - Configured in [`../src/config.py`](../src/config.py) (`PIANO_AI_OEMER_ENV_DIR`, default `C:\Users\Lenovo\anaconda3\envs\oemer_env`).
-   - Stack: Python 3.10, `oemer`, `onnxruntime-gpu==1.15.1`, `numpy<2` (see [`../setup_oemer.bat`](../setup_oemer.bat)).
+2. **Isolated OMR Conda Environment (`homr_env`) — Default AI GPU Mode:**
+   - Configured in [`../src/config.py`](../src/config.py) (`PIANO_AI_HOMR_ENV_DIR`, default `C:\Users\Lenovo\anaconda3\envs\homr_env`).
+   - Stack: Python 3.11, `homr[cuda]`, `onnxruntime-gpu`, `pypdfium2` (see [`../setup_homr.bat`](../setup_homr.bat)).
 
-3. **Audiveris CLI — Fast OMR Mode:**
+3. **Audiveris CLI — Fast CPU Mode:**
    - Configured via `PIANO_AI_AUDIVERIS_BIN` (defaults to `C:\Program Files\Audiveris\Audiveris.exe` or `Audiveris` on `PATH`).
 
 4. **Ollama Local LLM Server — RAG Tutor:**
@@ -42,6 +41,7 @@ Local Windows development and execution for the FastAPI web server (`src/app/mai
   ```
 - **Default Endpoint:** `http://127.0.0.1:8000` (configurable via `PIANO_AI_HOST` and `PIANO_AI_PORT`).
 - **Writable State During Operation:**
+  - `data/piano_sheet/benchmark/`: Benchmark suites (`<song>/` containing Ground Truth `.musicxml`/`.mxl`, source PDF/images, and cached OMR predictions).
   - `data/piano_sheet/raw_musicxml/`: MusicXML files uploaded directly or exported by `AudiverisRunner` / `OemerRunner`.
   - OS temp directory (`tempfile`): intermediate page PNGs, merged PDFs, and converted `.wav` clips (deleted on request completion).
   - Qdrant vector store runs in `:memory:` per score session (`src/rag/embeddings.py`).
@@ -55,9 +55,8 @@ Local Windows development and execution for the FastAPI web server (`src/app/mai
 
 - **API & session lifecycle unit tests:** `python -m unittest discover -s tests -v`
 - **Basic-Pitch batch report:** `python src/audio/pitch_tracker.py` (processes `data/audio/test/*.wav` → `basic_pitch_report.txt`).
-- **Audiveris smoke test:** `python src/omr/audiveris_runner.py` (expects `data/piano_sheet/pdf/River-flows-in-you.pdf`).
-- **Oemer smoke test:** `python src/omr/oemer_runner.py` (expects `data/piano_sheet/image/Mo_1.jpg`..`Mo_3.jpg`).
-- **OMR F1 comparison:** `python src/omr/compare_omr.py`.
+- **Audiveris smoke test:** `python src/omr/audiveris_runner.py` (expects `data/piano_sheet/benchmark/river_flows_in_you/River-flows-in-you.pdf`).
+- **OMR F1 benchmark suite:** `python src/omr/compare_omr.py` (or `--run-omr all` inside `project` Conda env to compare HOMR GPU vs Audiveris under `data/piano_sheet/benchmark/`).
 
 ## Interface
 
@@ -68,7 +67,7 @@ Local Windows development and execution for the FastAPI web server (`src/app/mai
 ## Ownership And Cleanup
 
 - Stop the server with `Ctrl+C` in the terminal.
-- Closing a score (`×`) deletes its in-memory session (`DELETE /api/score/{session_id}`). Temporary media files are cleaned in `finally:` blocks; `OemerRunner` and `AudiverisRunner` clean up intermediate per-page/temp files automatically.
+- Closing a score (`×`) deletes its in-memory session (`DELETE /api/score/{session_id}`). Temporary media files are cleaned in `finally:` blocks; `HomrRunner` and `AudiverisRunner` isolate and clean up intermediate per-page/temp files automatically.
 
 ## Validation
 

@@ -40,8 +40,9 @@ Out of scope:
 - [x] Replace Streamlit with FastAPI (`src/app/main.py`) + minimalist Light/Dark HTML/CSS/JS workspace (`src/ui/`), eliminating stale Sheet 1 -> Sheet 2 state bugs and switching Practice grading to integer MIDI numbers.
 - [x] Fix multi-page OMR measure renumbering (lossless pure-XML merger `mxml_merge.py`), `DifficultyScorer._note_density` multi-part aggregation, `setup_oemer.bat` syntax, and add unit tests in `tests/`.
 - [x] Phase 1 Upgrade: Flatten polyphonic `<voice>` streams in `MusicXMLParser`, unify RH/LH measure chunks with rhythmic durations and Global Score Summary, add Hybrid Measure+Semantic retrieval, switch embeddings to `intfloat/multilingual-e5-small`, and add live token streaming for Ollama chat.
+- [x] Phase 2 Upgrade (Steps 2.1–2.5): Multi-metric OMR benchmark with DP measure alignment & Global Bag F1 (`src/omr/compare_omr.py`), soft Audiveris image preprocessing (`src/omr/preprocessor.py`), MusicXML post-processing with opening G-clef guard (`src/omr/postprocessor.py`), Transformer CUDA GPU OMR (`src/omr/homr_runner.py`, default in UI via Gemini-style model picker + live ETA countdown), and removal of deprecated slow Oemer runner.
 - [ ] Verify `pip install -r requirements.txt` inside `project` Conda env and run end-to-end score upload + audio practice check + Ollama chat.
-- [ ] Milestone 2: Audit Phase 2 (OMR accuracy) or upgrade polyphonic `ScoreFollower` on `data/audio/demo/`.
+- [ ] Milestone 2 (Remaining): Upgrade polyphonic `ScoreFollower` on `data/audio/demo/`.
 
 ## Decisions
 

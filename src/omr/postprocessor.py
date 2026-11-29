@@ -449,8 +449,25 @@ def enforce_lh_octave_guard(root: ET.Element) -> dict:
             rh_vals = [rh for _, rh in all_lh_pairs]
             normal_lh_med = min(float(statistics.median(rh_vals)) - 16.0, 54.0)
 
+    # Protect pieces that legitimately open in explicit Treble clef (G) on Staff 2 with hand overlap
+    # (e.g. Merry Christmas Mr. Lawrence M1..32 before Bass clef appears at M33).
+    protected_opening_g_end = 0
+    if measure_records[0]["explicit_lh_clef_change"] and measure_records[0]["active_clef"] == "G":
+        first_f_idx = next(
+            (i for i in range(1, total_ms) if measure_records[i]["explicit_lh_clef_change"] and measure_records[i]["active_clef"] == "F"),
+            total_ms,
+        )
+        first_paired = next(
+            (r for r in measure_records[:first_f_idx] if r["rh_med"] is not None and r["lh_med"] is not None),
+            None,
+        )
+        if first_paired is not None and first_paired["lh_med"] >= first_paired["rh_med"] - 1.5:
+            protected_opening_g_end = first_f_idx
+
     flagged = [False] * total_ms
     for i, r in enumerate(measure_records):
+        if i < protected_opening_g_end:
+            continue
         rh_med, lh_med = r["rh_med"], r["lh_med"]
         if rh_med is None or lh_med is None:
             continue

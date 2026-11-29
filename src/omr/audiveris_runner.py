@@ -11,6 +11,7 @@ from PIL import Image, ImageOps
 
 from src.config import OMR_AUDIVERIS_BIN, RAW_MUSICXML_DIR
 from src.omr.mxml_merge import merge_musicxml_files
+from src.omr.postprocessor import postprocess_musicxml
 
 
 class AudiverisInvalidSheetError(RuntimeError):
@@ -150,53 +151,55 @@ class AudiverisRunner:
         total_sheets = 1
 
         try:
-            proc = subprocess.Popen(
-                [audiveris_cmd, "-batch", "-export", image_path, "-output", out_dir],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-            )
+            with tempfile.TemporaryDirectory() as aud_tmp:
+                proc = subprocess.Popen(
+                    [audiveris_cmd, "-batch", "-export", image_path, "-output", aud_tmp],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
 
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                log_lines.append(line)
-                m_total = re.search(r"Book\s+\d+\s*\|\s*(\d+)\s+sheets in", line)
-                if m_total:
-                    total_sheets = max(int(m_total.group(1)), 1)
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    log_lines.append(line)
+                    m_total = re.search(r"Book\s+\d+\s*\|\s*(\d+)\s+sheets in", line)
+                    if m_total:
+                        total_sheets = max(int(m_total.group(1)), 1)
 
-                m_page = re.search(r"Loaded image #(\d+)", line)
-                if m_page and on_progress is not None:
-                    cur_page = int(m_page.group(1))
-                    on_progress(cur_page, max(total_sheets, cur_page))
+                    m_page = re.search(r"Loaded image #(\d+)", line)
+                    if m_page and on_progress is not None:
+                        cur_page = int(m_page.group(1))
+                        on_progress(cur_page, max(total_sheets, cur_page))
 
-            return_code = proc.wait()
-            full_log = "".join(log_lines)
+                return_code = proc.wait()
+                full_log = "".join(log_lines)
 
-            if return_code != 0:
-                self._cleanup_temp_files(out_dir, base_name)
-                msg, invalid_sheets = _summarize_audiveris_failure(full_log)
+                if return_code != 0:
+                    msg, invalid_sheets = _summarize_audiveris_failure(full_log)
 
-                # If a multi-page PDF failed because of an invalid tail/cover sheet, split and recover valid pages
-                if (
-                    _allow_pdf_fallback
-                    and invalid_sheets
-                    and image_path.lower().endswith(".pdf")
-                ):
-                    recovered = self._recover_pdf_page_by_page(image_path, base_name, on_progress)
-                    if recovered:
-                        return recovered
+                    # If a multi-page PDF failed because of an invalid tail/cover sheet, split and recover valid pages
+                    if (
+                        _allow_pdf_fallback
+                        and invalid_sheets
+                        and image_path.lower().endswith(".pdf")
+                    ):
+                        recovered = self._recover_pdf_page_by_page(image_path, base_name, on_progress)
+                        if recovered:
+                            return recovered
 
-                if invalid_sheets:
-                    raise AudiverisInvalidSheetError(msg, invalid_sheets=invalid_sheets)
-                raise RuntimeError(msg)
+                    if invalid_sheets:
+                        raise AudiverisInvalidSheetError(msg, invalid_sheets=invalid_sheets)
+                    raise RuntimeError(msg)
 
-            return self._collect_exported_musicxml(out_dir, base_name, full_log)
+                exported = self._collect_exported_musicxml(aud_tmp, out_dir, base_name, full_log)
+            if _allow_pdf_fallback and exported.lower().endswith((".xml", ".musicxml")):
+                postprocess_musicxml(exported, fix_lh_guard=False, sync_keys=True, filter_outliers=True)
+            return exported
 
         except FileNotFoundError as e:
-            self._cleanup_temp_files(out_dir, base_name)
             if getattr(e, "filename", None) == audiveris_cmd:
                 raise RuntimeError(
                     f"Không tìm thấy phần mềm Audiveris tại '{audiveris_cmd}'. Hãy kiểm tra cài đặt hoặc biến PIANO_AI_AUDIVERIS_BIN."
@@ -209,19 +212,11 @@ class AudiverisRunner:
         base_name: str,
         on_progress: Callable[[int, int], None] | None,
     ) -> str | None:
-        try:
-            from pdf2image import convert_from_path
-        except ImportError:
-            return None
+        from src.omr.pdf_utils import render_pdf_to_pngs
 
         try:
             with tempfile.TemporaryDirectory() as tmp_dir:
-                pages = convert_from_path(pdf_path, dpi=250)
-                page_paths = []
-                for idx, page in enumerate(pages):
-                    p = os.path.join(tmp_dir, f"{base_name}_p{idx + 1}.png")
-                    page.save(p, format="PNG", dpi=(250, 250))
-                    page_paths.append(p)
+                page_paths = render_pdf_to_pngs(pdf_path, tmp_dir, base_name, dpi=250)
                 final_path, _ = self.process_images(
                     page_paths,
                     base_name=base_name,
@@ -286,9 +281,11 @@ class AudiverisRunner:
         if len(mxl_files) == 1:
             if mxl_files[0] != final_path:
                 shutil.move(mxl_files[0], final_path)
+            postprocess_musicxml(final_path, fix_lh_guard=False, sync_keys=True, filter_outliers=True)
             return (final_path, warnings) if return_warnings else final_path
 
         merge_musicxml_files(mxl_files, final_path)
+        postprocess_musicxml(final_path, fix_lh_guard=False, sync_keys=True, filter_outliers=True)
 
         for mxl_file in mxl_files:
             if mxl_file != final_path and os.path.exists(mxl_file):
@@ -299,51 +296,39 @@ class AudiverisRunner:
 
         return (final_path, warnings) if return_warnings else final_path
 
-    def _collect_exported_musicxml(self, out_dir: str, base_name: str, full_log: str) -> str:
-        flat_mxl = os.path.join(out_dir, f"{base_name}.mxl")
-        flat_xml = os.path.join(out_dir, f"{base_name}.xml")
-        sub_mxl = os.path.join(out_dir, base_name, f"{base_name}.mxl")
-        sub_xml = os.path.join(out_dir, base_name, f"{base_name}.xml")
+    def _collect_exported_musicxml(self, work_dir: str, out_dir: str, base_name: str, full_log: str) -> str:
+        """Moves/extracts Audiveris MusicXML output from isolated `work_dir` into `out_dir` without touching unrelated files."""
+        flat_mxl = os.path.join(work_dir, f"{base_name}.mxl")
+        flat_xml = os.path.join(work_dir, f"{base_name}.xml")
+        sub_mxl = os.path.join(work_dir, base_name, f"{base_name}.mxl")
+        sub_xml = os.path.join(work_dir, base_name, f"{base_name}.xml")
 
-        mvt_mxl_files = sorted(glob.glob(os.path.join(out_dir, f"{base_name}.mvt*.mxl")))
-        mvt_xml_files = sorted(glob.glob(os.path.join(out_dir, f"{base_name}.mvt*.xml")))
+        mvt_mxl_files = sorted(glob.glob(os.path.join(work_dir, f"{base_name}.mvt*.mxl")))
+        mvt_xml_files = sorted(glob.glob(os.path.join(work_dir, f"{base_name}.mvt*.xml")))
         mvt_files = mvt_mxl_files if mvt_mxl_files else mvt_xml_files
 
         if len(mvt_files) > 1:
             final_path = os.path.join(out_dir, f"{base_name}_audiveris.musicxml")
             merge_musicxml_files(mvt_files, final_path)
-            self._cleanup_temp_files(out_dir, base_name)
             return final_path
 
         if os.path.exists(flat_mxl):
-            final_path = self._extract_mxl(flat_mxl, out_dir, base_name)
-            self._cleanup_temp_files(out_dir, base_name)
-            return final_path
+            return self._extract_mxl(flat_mxl, out_dir, base_name)
         if os.path.exists(flat_xml):
             final_path = os.path.join(out_dir, f"{base_name}_audiveris.musicxml")
-            os.replace(flat_xml, final_path)
-            self._cleanup_temp_files(out_dir, base_name)
+            shutil.move(flat_xml, final_path)
             return final_path
         if len(mvt_files) == 1:
             if mvt_files[0].endswith(".mxl"):
-                final_path = self._extract_mxl(mvt_files[0], out_dir, base_name)
-            else:
-                final_path = os.path.join(out_dir, f"{base_name}_audiveris.musicxml")
-                os.replace(mvt_files[0], final_path)
-            self._cleanup_temp_files(out_dir, base_name)
+                return self._extract_mxl(mvt_files[0], out_dir, base_name)
+            final_path = os.path.join(out_dir, f"{base_name}_audiveris.musicxml")
+            shutil.move(mvt_files[0], final_path)
             return final_path
         if os.path.exists(sub_mxl):
-            final_path = self._extract_mxl(sub_mxl, out_dir, base_name)
-            self._cleanup_temp_files(out_dir, base_name)
-            if os.path.exists(os.path.join(out_dir, base_name)):
-                shutil.rmtree(os.path.join(out_dir, base_name), ignore_errors=True)
-            return final_path
+            return self._extract_mxl(sub_mxl, out_dir, base_name)
         if os.path.exists(sub_xml):
             final_path = os.path.join(out_dir, f"{base_name}_audiveris.musicxml")
-            os.replace(sub_xml, final_path)
-            self._cleanup_temp_files(out_dir, base_name)
-            if os.path.exists(os.path.join(out_dir, base_name)):
-                shutil.rmtree(os.path.join(out_dir, base_name), ignore_errors=True)
+            shutil.move(sub_xml, final_path)
             return final_path
 
         raise FileNotFoundError(
@@ -351,8 +336,8 @@ class AudiverisRunner:
         )
 
     def _cleanup_temp_files(self, out_dir: str, base_name: str):
-        """Remove .omr project files and .log files left behind by Audiveris."""
-        for pattern in [f"{base_name}.omr", f"{base_name}*.log", f"{base_name}*.mxl", f"{base_name}-*.log"]:
+        """Legacy helper kept only for `.omr`/`.log` cleanup; never deletes `.mxl` user inputs."""
+        for pattern in [f"{base_name}.omr", f"{base_name}*.log", f"{base_name}-*.log"]:
             for f in glob.glob(os.path.join(out_dir, pattern)):
                 try:
                     os.remove(f)
@@ -382,7 +367,7 @@ class AudiverisRunner:
 if __name__ == "__main__":
     import time
 
-    TEST_INPUT_PDF = "data/piano_sheet/pdf/River-flows-in-you.pdf"
+    TEST_INPUT_PDF = "data/piano_sheet/benchmark/river_flows_in_you/River-flows-in-you.pdf"
     print(f"--- Testing AudiverisRunner on {TEST_INPUT_PDF} ---")
     start = time.time()
 

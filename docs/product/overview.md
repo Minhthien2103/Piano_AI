@@ -10,9 +10,9 @@ Primary reference: [`../../README.md`](../../README.md).
 
 1. **Dual-Engine Sheet Music Digitization (OMR) — Implemented**
    - Users upload sheet music as single/multiple images (`.png`, `.jpg`, `.jpeg`), `.pdf`, or pre-existing `.xml`/`.musicxml`/`.mxl` files in the web studio (`src/ui/` + `src/app/main.py`).
-   - **Fast Mode (`Audiveris`):** Rule-based CLI engine for clean, standard scores.
-   - **Pro Mode (`Oemer`):** U-Net deep learning engine running in an isolated Conda environment (`oemer_env`) for denser layouts.
-   - Users can download the resulting MusicXML file directly from the UI.
+   - **AI GPU Mode (`HOMR`, Default):** UNet + Vision Transformer (`segnet_fp16` + `TrOMR`) running via ONNX CUDA in an isolated Conda environment (`homr_env`).
+   - **Fast CPU Mode (`Audiveris`):** Rule-based Java CLI engine paired with soft highlight/watermark image cleanup (`src/omr/preprocessor.py`).
+   - Both paths feed MusicXML through deterministic post-processing (`src/omr/postprocessor.py`) before parsing, and users can download the resulting MusicXML file directly from the UI.
 
 2. **Score Difficulty Analysis & Practice Planning — Implemented**
    - `DifficultyScorer` computes a 1–10 overall difficulty score across 6 metrics: Key Complexity, Rhythmic Complexity, Chord Density, Hand Span, Note Density, and Pitch Range.

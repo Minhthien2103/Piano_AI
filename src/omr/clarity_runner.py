@@ -52,7 +52,7 @@ class ClarityOMRRunner:
 if __name__ == "__main__":
     import time
     
-    TEST_INPUT_PDF = "data/piano_sheet/pdf/River-flows-in-you.pdf"
+    TEST_INPUT_PDF = "data/piano_sheet/benchmark/river_flows_in_you/River-flows-in-you.pdf"
     
     print(f"--- Testing ClarityOMRRunner on {TEST_INPUT_PDF} ---")
     start = time.time()

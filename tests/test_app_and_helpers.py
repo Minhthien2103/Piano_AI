@@ -80,7 +80,7 @@ class TestPianoAIBackend(unittest.TestCase):
         raw_body = (
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="omr_engine"\r\n\r\n'
-            f"oemer\r\n"
+            f"homr\r\n"
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="files"; filename="test.musicxml"\r\n'
             f"Content-Type: application/xml\r\n\r\n"
@@ -95,7 +95,7 @@ class TestPianoAIBackend(unittest.TestCase):
         with patch.dict("sys.modules", {"multipart": None}):
             fields, files = asyncio.run(parse_multipart_request(req))
 
-        self.assertEqual(fields.get("omr_engine"), "oemer")
+        self.assertEqual(fields.get("omr_engine"), "homr")
         self.assertEqual(len(files.get("files", [])), 1)
         self.assertEqual(files["files"][0].filename, "test.musicxml")
         self.assertEqual(files["files"][0].content, b"<score-partwise/>")
@@ -134,6 +134,7 @@ class TestPianoAIBackend(unittest.TestCase):
                 if not sent_request:
                     sent_request = True
                     return {"type": "http.request", "body": b"", "more_body": False}
+                await asyncio.sleep(5)
                 return {"type": "http.disconnect"}
 
             async def send(msg):

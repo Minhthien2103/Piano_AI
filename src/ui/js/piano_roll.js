@@ -22,7 +22,7 @@ export class PianoRollController {
     this.onPlayStateChange = onPlayStateChange || (() => {});
 
     this.notes = [];
-    this.bpm = 120;
+    this.bpm = 100;
     this.totalBeats = 32;
     this.beatsPerMeasure = 4;
     this.measureStartBeats = new Map();
