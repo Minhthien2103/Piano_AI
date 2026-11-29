@@ -81,6 +81,7 @@ class ScoreSession:
 
 
 _SESSIONS: dict[str, ScoreSession] = {}
+_DEMO_CLIP_CACHE: dict[str, Any] | None = None
 _EMBEDDER_SINGLETON: Any = None
 _CHATBOT_SINGLETON: Any = None
 _TRACKER_SINGLETON: Any = None
@@ -242,11 +243,11 @@ def _process_score_sync(
                     _emit(0, 1, "Đang tách các trang PDF...", 8)
                     saved_paths = render_pdf_to_pngs(input_path, tmp_dir, base_name, dpi=200)
                     tot_pages = len(saved_paths)
-                    _emit(0, tot_pages, f"Đang khởi chạy HOMR GPU ({tot_pages} trang)...", 12)
+                    _emit(0, tot_pages, f"Đang khởi chạy HOMR...", 12)
 
                     def _on_homr_pdf_page(cur: int, tot: int) -> None:
                         pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
-                        _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (HOMR GPU)...", pct)
+                        _emit(cur, tot, f"Đang đọc trang {cur}/{tot}...", pct)
 
                     musicxml_path, warnings = runner.process_images(
                         saved_paths,
@@ -255,15 +256,15 @@ def _process_score_sync(
                         return_warnings=True,
                     )
                 except RuntimeError:
-                    _emit(1, 1, "Đang đọc PDF bằng HOMR GPU...", 25)
+                    _emit(1, 1, "Đang đọc PDF bằng HOMR...", 25)
                     musicxml_path = runner.process_pdf(input_path, base_name=base_name)
             else:
                 used_engine = "audiveris"
-                _emit(1, 1, "Đang khởi chạy Audiveris trên PDF...", 10)
+                _emit(1, 1, "Đang khởi chạy Audiveris...", 10)
 
                 def _on_aud_pdf_page(cur: int, tot: int) -> None:
                     pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
-                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (Audiveris)...", pct)
+                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot}...", pct)
 
                 musicxml_path = AudiverisRunner(output_dir=out_dir).process_image(
                     input_path, on_progress=_on_aud_pdf_page
@@ -292,7 +293,7 @@ def _process_score_sync(
 
                 def _on_homr_img_page(cur: int, tot: int) -> None:
                     pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
-                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (HOMR GPU)...", pct)
+                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot}...", pct)
 
                 musicxml_path, warnings = runner.process_images(
                     saved_paths,
@@ -313,7 +314,7 @@ def _process_score_sync(
 
                 def _on_aud_img_page(cur: int, tot: int) -> None:
                     pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
-                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot} (Audiveris)...", pct)
+                    _emit(cur, tot, f"Đang đọc trang {cur}/{tot}...", pct)
 
                 musicxml_path, warnings = AudiverisRunner(output_dir=out_dir).process_images(
                     saved_paths,
@@ -322,7 +323,7 @@ def _process_score_sync(
                     return_warnings=True,
                 )
 
-    _emit(1, 1, "Đang hậu kiểm MusicXML & hiệu chỉnh khóa tay trái...", 86)
+    _emit(1, 1, "Đang hậu kiểm...", 86)
 
     if musicxml_path.lower().endswith((".xml", ".musicxml")):
         try:
@@ -345,7 +346,7 @@ def _process_score_sync(
         except Exception:
             pass
 
-    _emit(1, 1, "Đang phân tích độ khó & dựng Piano Roll...", 88)
+    _emit(1, 1, "Đang phân tích độ khó...", 88)
 
     # Parse MusicXML ONCE and reuse across Piano Roll, Analyzer, and RAG
     parser = MusicXMLParser()
@@ -522,6 +523,162 @@ async def health_check():
 @app.get("/api/models")
 async def list_models():
     return {"models": get_pipeline_models_metadata()}
+
+
+def _extract_benchmark_demo_clip(
+    mxl_path: str | None = None,
+    max_systems: int = 2,
+    default_bpm: int = 80,
+) -> dict[str, Any]:
+    """Extract the opening systems from the Cause I Love You benchmark GT MXL cleanly in stdlib Python."""
+    from src.omr.compare_omr import _load_xml_root, _note_midi
+
+    target_path = mxl_path or os.path.join(
+        PROJECT_ROOT, "data", "piano_sheet", "benchmark", "cause_i_love_you", "cause-i-love-you.mxl"
+    )
+    if not os.path.isfile(target_path):
+        raise FileNotFoundError(f"Benchmark GT score not found: {target_path}")
+
+    root = _load_xml_root(target_path)
+    parts = root.findall(".//part")
+    if not parts:
+        raise ValueError(f"No <part> found in {target_path}")
+
+    ref_measures = parts[0].findall("measure")
+    systems_seen = 1
+    measure_limit = len(ref_measures)
+    for idx, m_el in enumerate(ref_measures):
+        if idx == 0:
+            continue
+        pr = m_el.find("print")
+        if pr is not None and (pr.attrib.get("new-system") == "yes" or pr.attrib.get("new-page") == "yes"):
+            systems_seen += 1
+            if systems_seen > max_systems:
+                measure_limit = idx
+                break
+
+    multi_part = len(parts) >= 2
+    parsed_parts = parts[:2] if multi_part else [parts[0]]
+    notes: list[dict[str, Any]] = []
+    tempo_bpm: int | None = None
+    time_sig = "4/4"
+    total_beats = 0.0
+
+    for p_idx, part_el in enumerate(parsed_parts):
+        divisions = 1
+        beats_per_measure = 4.0
+        beat_base = 0.0
+
+        for m_idx, m_el in enumerate(part_el.findall("measure")[:measure_limit], start=1):
+            raw_num = (m_el.attrib.get("number") or "").strip()
+            measure_num = int(raw_num) if raw_num.isdigit() else m_idx
+
+            if tempo_bpm is None:
+                for sound_el in m_el.findall(".//sound"):
+                    t_attr = sound_el.attrib.get("tempo")
+                    if t_attr:
+                        try:
+                            tempo_bpm = max(20, min(300, int(round(float(t_attr)))))
+                            break
+                        except ValueError:
+                            pass
+                if tempo_bpm is None:
+                    pm_text = m_el.findtext(".//per-minute")
+                    if pm_text:
+                        try:
+                            tempo_bpm = max(20, min(300, int(round(float(pm_text)))))
+                        except ValueError:
+                            pass
+
+            cursor = beat_base
+            last_start = beat_base
+
+            for child in m_el:
+                if child.tag == "attributes":
+                    div_txt = child.findtext("divisions")
+                    if div_txt:
+                        try:
+                            divisions = max(1, int(float(div_txt)))
+                        except ValueError:
+                            pass
+                    beats_txt = child.findtext("time/beats")
+                    beat_type_txt = child.findtext("time/beat-type")
+                    if beats_txt and beat_type_txt:
+                        try:
+                            b_num = int(beats_txt)
+                            b_den = int(beat_type_txt)
+                            if b_num > 0 and b_den > 0:
+                                time_sig = f"{b_num}/{b_den}"
+                                beats_per_measure = b_num * (4.0 / b_den)
+                        except ValueError:
+                            pass
+                elif child.tag == "backup":
+                    dur_txt = child.findtext("duration")
+                    if dur_txt:
+                        cursor -= float(dur_txt) / divisions
+                elif child.tag == "forward":
+                    dur_txt = child.findtext("duration")
+                    if dur_txt:
+                        cursor += float(dur_txt) / divisions
+                elif child.tag == "note":
+                    dur_txt = child.findtext("duration")
+                    if not dur_txt:
+                        continue
+                    dur_beats = float(dur_txt) / divisions
+                    if dur_beats <= 0:
+                        continue
+                    is_chord = child.find("chord") is not None
+                    start_beat = last_start if is_chord else cursor
+                    if not is_chord:
+                        last_start = start_beat
+                        cursor += dur_beats
+
+                    if child.find("rest") is not None:
+                        continue
+                    midi = _note_midi(child)
+                    if midi is None:
+                        continue
+
+                    staff_txt = child.findtext("staff")
+                    hand_idx = p_idx if multi_part else (1 if staff_txt == "2" else 0)
+                    notes.append(
+                        {
+                            "note": midi_to_ascii_note(midi),
+                            "midi": midi,
+                            "start_beat": round(max(0.0, start_beat), 4),
+                            "duration_beats": round(dur_beats, 4),
+                            "part_index": hand_idx,
+                            "measure": measure_num,
+                        }
+                    )
+
+            beat_base += beats_per_measure
+            if beat_base > total_beats:
+                total_beats = beat_base
+
+    notes.sort(key=lambda x: (x["start_beat"], x["part_index"], x["midi"]))
+    return {
+        "title": "Cause I Love You (GT · 2 dòng đầu)",
+        "source": "data/piano_sheet/benchmark/cause_i_love_you/cause-i-love-you.mxl",
+        "measures": measure_limit,
+        "tempo_bpm": tempo_bpm or default_bpm,
+        "time_signature": time_sig,
+        "total_beats": round(total_beats, 4),
+        "notes": notes,
+    }
+
+
+@app.get("/api/demo/piano-sample")
+async def get_demo_piano_sample():
+    global _DEMO_CLIP_CACHE
+    if _DEMO_CLIP_CACHE is None:
+        try:
+            _DEMO_CLIP_CACHE = _extract_benchmark_demo_clip()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to load demo excerpt: {exc}")
+    return _DEMO_CLIP_CACHE
 
 
 def _serialize_session(session: ScoreSession) -> dict[str, Any]:

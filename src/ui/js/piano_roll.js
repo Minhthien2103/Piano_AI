@@ -1,6 +1,6 @@
 /**
- * PianoRollController — HiDPI 88-key Canvas renderer + Tone.js Sampler playback.
- * Supports clean reset between scores, seeking to any measure, and practice note highlights.
+ * PianoRollController — HiDPI 88-key Canvas renderer + smplr / Tone.js multi-voice playback.
+ * Supports clean reset between scores, seeking to any measure, practice highlights, and GT demo playback.
  */
 
 const MIDI_MIN = 21; // A0
@@ -12,14 +12,56 @@ const LEAD_IN_BEATS = -2;
 const WHITE_IDX = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
 const IS_BLACK = [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0];
 
+const SOUND_STORAGE_KEY = "piano_ai_sound";
+export const DEFAULT_SOUND_PRESET = "splendid_grand";
+export const SOUND_PRESETS = {
+  splendid_grand: { key: "splendid_grand", label: "Splendid Grand" },
+  bright_acoustic_piano: { key: "bright_acoustic_piano", label: "Bright Acoustic" },
+  electric_piano: { key: "electric_piano", label: "Electric Piano" },
+};
+
+let _smplrModulePromise = null;
+async function loadSmplrModule() {
+  if (!_smplrModulePromise) {
+    _smplrModulePromise = import("https://cdn.jsdelivr.net/npm/smplr/+esm")
+      .catch(() => import("https://esm.sh/smplr"))
+      .catch((err) => {
+        _smplrModulePromise = null;
+        throw err;
+      });
+  }
+  return _smplrModulePromise;
+}
+
+function createSmplrInstrument(CtorOrFactory, ctx, options) {
+  try {
+    return CtorOrFactory(ctx, options);
+  } catch (err) {
+    if (err instanceof TypeError) {
+      return new CtorOrFactory(ctx, options);
+    }
+    throw err;
+  }
+}
+
+function readStoredSoundPreset() {
+  try {
+    const saved = globalThis.localStorage?.getItem?.(SOUND_STORAGE_KEY);
+    if (saved && SOUND_PRESETS[saved]) return saved;
+  } catch (_) {}
+  return DEFAULT_SOUND_PRESET;
+}
+
 export class PianoRollController {
-  constructor({ rollCanvas, keyCanvas, onPositionChange, onPlayStateChange }) {
+  constructor({ rollCanvas, keyCanvas, onPositionChange, onPlayStateChange, onDemoStateChange, smplrLoader }) {
     this.rollCanvas = rollCanvas;
     this.keyCanvas = keyCanvas;
     this.rollCtx = rollCanvas.getContext("2d");
     this.keyCtx = keyCanvas.getContext("2d");
     this.onPositionChange = onPositionChange || (() => {});
     this.onPlayStateChange = onPlayStateChange || (() => {});
+    this.onDemoStateChange = onDemoStateChange || (() => {});
+    this._smplrLoader = smplrLoader || loadSmplrModule;
 
     this.notes = [];
     this.bpm = 100;
@@ -36,6 +78,16 @@ export class PianoRollController {
 
     this.practiceHighlight = null; // { correct: Set, missing: Set, extra: Set }
 
+    this.soundPreset = readStoredSoundPreset();
+    this.audioCtx = null;
+    this._instrumentPromises = new Map();
+    this._resolvedInstruments = new Map();
+    this._activeInstrument = null;
+    this._playGen = 0;
+    this._demoToken = 0;
+    this._demoEndTimer = null;
+    this._demoPlayback = { presetKey: null, status: "idle" };
+
     this.sampler = null;
     this.samplerReady = false;
     this._cssRollW = 0;
@@ -48,10 +100,76 @@ export class PianoRollController {
     requestAnimationFrame(this._animate);
   }
 
-  _ensureAudioSampler() {
-    if (this.sampler || !window.Tone) return;
+  unlockAudioContext() {
+    if (!this.audioCtx) {
+      const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (Ctx) {
+        try {
+          this.audioCtx = new Ctx();
+        } catch (_) {
+          this.audioCtx = null;
+        }
+      }
+    }
+    if (this.audioCtx && this.audioCtx.state === "suspended") {
+      this.audioCtx.resume().catch(() => {});
+    }
+    if (globalThis.Tone?.start) {
+      Promise.resolve(globalThis.Tone.start()).catch(() => {});
+    }
+    return this.audioCtx;
+  }
+
+  _buildSmplrSpec(smplr, ctx, presetKey) {
+    if (presetKey === "bright_acoustic_piano") {
+      return createSmplrInstrument(smplr.Soundfont, ctx, {
+        instrument: "bright_acoustic_piano",
+        kit: "MusyngKite",
+        volume: 105,
+      });
+    }
+    if (presetKey === "electric_piano") {
+      return createSmplrInstrument(smplr.ElectricPiano, ctx, {
+        instrument: "CP80",
+        volume: 100,
+      });
+    }
+    return createSmplrInstrument(smplr.SplendidGrandPiano, ctx, { volume: 100 });
+  }
+
+  async _loadSmplrInstrument(presetKey) {
+    if (!SOUND_PRESETS[presetKey]) return null;
+    if (this._resolvedInstruments.has(presetKey)) {
+      return this._resolvedInstruments.get(presetKey);
+    }
+    if (!this._instrumentPromises.has(presetKey)) {
+      const loadTask = (async () => {
+        try {
+          const ctx = this.unlockAudioContext();
+          if (!ctx) return null;
+          if (ctx.state === "suspended") {
+            await ctx.resume().catch(() => {});
+          }
+          const smplr = await this._smplrLoader();
+          const inst = this._buildSmplrSpec(smplr, ctx, presetKey);
+          const ready = inst?.ready || inst?.load;
+          if (ready) await ready;
+          this._resolvedInstruments.set(presetKey, inst);
+          return inst;
+        } catch (_) {
+          this._instrumentPromises.delete(presetKey);
+          return null;
+        }
+      })();
+      this._instrumentPromises.set(presetKey, loadTask);
+    }
+    return this._instrumentPromises.get(presetKey);
+  }
+
+  _ensureToneFallbackSampler() {
+    if (this.sampler || !globalThis.Tone) return;
     try {
-      const Tone = window.Tone;
+      const Tone = globalThis.Tone;
       const reverb = new Tone.Freeverb({ roomSize: 0.72, dampening: 3200 }).toDestination();
       reverb.wet.value = 0.3;
 
@@ -76,6 +194,109 @@ export class PianoRollController {
     } catch (_) {
       this.sampler = null;
     }
+  }
+
+  async _ensureAudioSampler() {
+    const inst = await this._loadSmplrInstrument(this.soundPreset);
+    if (inst) {
+      this._activeInstrument = { kind: "smplr", presetKey: this.soundPreset, inst };
+      return this._activeInstrument;
+    }
+    this._ensureToneFallbackSampler();
+    if (this.sampler) {
+      this._activeInstrument = { kind: "tone", presetKey: "salamander", inst: this.sampler };
+      return this._activeInstrument;
+    }
+    return null;
+  }
+
+  async setSoundPreset(presetKey) {
+    if (!SOUND_PRESETS[presetKey]) return this.soundPreset;
+    const changed = this.soundPreset !== presetKey;
+    this.soundPreset = presetKey;
+    try {
+      globalThis.localStorage?.setItem?.(SOUND_STORAGE_KEY, presetKey);
+    } catch (_) {}
+
+    if (this.playing && (changed || !this._activeInstrument || this._activeInstrument.presetKey !== presetKey)) {
+      this._clearScheduledAudio();
+      await this._ensureAudioSampler();
+      if (this.playing) {
+        this._scheduleAudioFromCurrentBeat();
+      }
+    }
+    return this.soundPreset;
+  }
+
+  _emitDemoState(nextState) {
+    this._demoPlayback = nextState;
+    this.onDemoStateChange(this._demoPlayback);
+  }
+
+  stopDemo() {
+    this._demoToken += 1;
+    if (this._demoEndTimer) {
+      clearTimeout(this._demoEndTimer);
+      this._demoEndTimer = null;
+    }
+    this._stopAllInstruments();
+    if (this._demoPlayback.status !== "idle" || this._demoPlayback.presetKey !== null) {
+      this._emitDemoState({ presetKey: null, status: "idle" });
+    }
+  }
+
+  async playDemoClip(presetKey, clip) {
+    if (!SOUND_PRESETS[presetKey] || !clip || !Array.isArray(clip.notes) || !clip.notes.length) {
+      return;
+    }
+
+    this.unlockAudioContext();
+    if (this._demoPlayback.presetKey === presetKey && this._demoPlayback.status !== "idle") {
+      this.stopDemo();
+      return;
+    }
+
+    if (this.playing) {
+      this.stop();
+    }
+    this.stopDemo();
+
+    const token = ++this._demoToken;
+    this._emitDemoState({ presetKey, status: "loading" });
+
+    const inst = await this._loadSmplrInstrument(presetKey);
+    if (token !== this._demoToken) return;
+
+    if (!inst) {
+      this._emitDemoState({ presetKey: null, status: "idle" });
+      throw new Error("Không tải được bộ tiếng piano. Hãy kiểm tra kết nối mạng.");
+    }
+
+    const ctx = this.audioCtx;
+    if (ctx && ctx.state === "suspended") {
+      await ctx.resume().catch(() => {});
+    }
+    if (token !== this._demoToken) return;
+
+    const bpm = Math.max(Number(clip.tempo_bpm) || 80, 20);
+    const secPerBeat = 60 / bpm;
+    const startBase = (ctx ? ctx.currentTime : 0) + 0.06;
+
+    for (const n of clip.notes) {
+      const noteTime = startBase + (Number(n.start_beat) || 0) * secPerBeat;
+      const durSec = Math.max((Number(n.duration_beats) || 0.25) * secPerBeat * 1.45, 0.42);
+      const velocity = n.part_index === 0 ? 92 : 76;
+      inst.start({ note: n.midi, velocity, time: noteTime, duration: durSec });
+    }
+
+    this._emitDemoState({ presetKey, status: "playing" });
+    const totalBeats = Number(clip.total_beats) || 16;
+    const stopDelayMs = Math.ceil((totalBeats * secPerBeat + 0.8) * 1000);
+    this._demoEndTimer = setTimeout(() => {
+      if (token === this._demoToken) {
+        this.stopDemo();
+      }
+    }, stopDelayMs);
   }
 
   _initResizeObserver() {
@@ -157,19 +378,34 @@ export class PianoRollController {
     this.draw();
   }
 
+  _stopAllInstruments() {
+    for (const inst of this._resolvedInstruments.values()) {
+      try {
+        inst?.stop?.();
+      } catch (_) {}
+    }
+    if (this.sampler) {
+      try {
+        this.sampler.releaseAll();
+      } catch (_) {}
+    }
+  }
+
   _clearScheduledAudio() {
-    if (!window.Tone) return;
-    try {
-      window.Tone.Transport.stop();
-      window.Tone.Transport.cancel();
-      if (this.sampler) this.sampler.releaseAll();
-    } catch (_) {}
+    if (globalThis.Tone?.Transport) {
+      try {
+        globalThis.Tone.Transport.stop();
+        globalThis.Tone.Transport.cancel();
+      } catch (_) {}
+    }
+    this._stopAllInstruments();
   }
 
   _scheduleAudioFromCurrentBeat() {
     this._clearScheduledAudio();
-    const Tone = window.Tone;
-    if (!Tone || !this.sampler) {
+    const Tone = globalThis.Tone;
+    const active = this._activeInstrument;
+    if (!Tone || (!active && !this.sampler)) {
       this.usingToneClock = false;
       this.fallbackStartPerf = performance.now();
       return;
@@ -187,7 +423,18 @@ export class PianoRollController {
       const startTicks = `${Math.round(offsetBeats * Tone.Transport.PPQ)}i`;
 
       Tone.Transport.schedule((time) => {
-        if (this.samplerReady) {
+        if (active?.kind === "smplr" && active.inst) {
+          const ctx = this.audioCtx;
+          const delay = ctx ? Math.max(0, time - Tone.context.currentTime) : 0;
+          const triggerAt = ctx ? ctx.currentTime + delay : 0;
+          const velocity = n.part_index === 0 ? 92 : 76;
+          active.inst.start({
+            note: n.midi,
+            velocity,
+            time: triggerAt,
+            duration: Math.max(durSec * 1.25, 0.25),
+          });
+        } else if (this.sampler && this.samplerReady) {
           this.sampler.triggerAttackRelease(noteName, durSec, time);
         }
       }, startTicks);
@@ -207,18 +454,24 @@ export class PianoRollController {
 
   async play() {
     if (!this.notes.length) return;
+    this.stopDemo();
+    this.unlockAudioContext();
+
     if (this.currentBeat >= this.totalBeats) {
       this.currentBeat = LEAD_IN_BEATS;
     }
     this.practiceHighlight = null;
     this.baseBeat = this.currentBeat;
-    this._ensureAudioSampler();
 
-    if (window.Tone) {
+    const gen = ++this._playGen;
+    if (globalThis.Tone?.start) {
       try {
-        await window.Tone.start();
+        await globalThis.Tone.start();
       } catch (_) {}
     }
+
+    await this._ensureAudioSampler();
+    if (gen !== this._playGen) return;
 
     this._scheduleAudioFromCurrentBeat();
     this.fallbackStartPerf = performance.now();
@@ -227,6 +480,7 @@ export class PianoRollController {
   }
 
   stop() {
+    this._playGen += 1;
     this.playing = false;
     this._clearScheduledAudio();
     this.onPlayStateChange(false);
@@ -391,7 +645,7 @@ export class PianoRollController {
     }
 
     // Falling note bars
-    const activeMidis = new Set();
+    const activeHands = new Map(); // midi -> "rh" | "lh" | "both"
     for (const n of this.notes) {
       const yTop = this._beatToY(n.start_beat + n.duration_beats, H);
       const yBottom = this._beatToY(n.start_beat, H);
@@ -405,12 +659,16 @@ export class PianoRollController {
       const isActive =
         n.start_beat <= this.currentBeat &&
         this.currentBeat < n.start_beat + n.duration_beats;
-      if (isActive) activeMidis.add(n.midi);
-
       const isRH = n.part_index === 0;
+      const hand = isRH ? "rh" : "lh";
+      if (isActive) {
+        const prev = activeHands.get(n.midi);
+        activeHands.set(n.midi, prev && prev !== hand ? "both" : hand);
+      }
+
       const fill = isRH
         ? (isActive ? "#93c5fd" : "#60a5fa")
-        : (isActive ? "#cbd5e1" : "#818cf8");
+        : (isActive ? "#c4b5fd" : "#a78bfa");
 
       ctx.globalAlpha = isActive ? 1.0 : 0.86;
       ctx.fillStyle = fill;
@@ -420,11 +678,18 @@ export class PianoRollController {
     }
     ctx.globalAlpha = 1;
 
-    this._drawKeyboard(KW, KH, activeMidis);
+    this._drawKeyboard(KW, KH, activeHands);
   }
 
-  _resolveKeyFill(midi, isBlack, activeMidis) {
-    if (activeMidis.has(midi)) {
+  _resolveKeyFill(midi, isBlack, activeHands) {
+    const activeHand = activeHands.get(midi);
+    if (activeHand === "lh") {
+      return isBlack ? "#8b5cf6" : "#a78bfa";
+    }
+    if (activeHand === "both") {
+      return isBlack ? "#6366f1" : "#818cf8";
+    }
+    if (activeHand === "rh") {
       return isBlack ? "#3b82f6" : "#60a5fa";
     }
     if (this.practiceHighlight) {
@@ -435,7 +700,7 @@ export class PianoRollController {
     return isBlack ? "#18181b" : "#f4f4f5";
   }
 
-  _drawKeyboard(W, H, activeMidis) {
+  _drawKeyboard(W, H, activeHands) {
     const kctx = this.keyCtx;
     kctx.clearRect(0, 0, W, H);
 
@@ -450,7 +715,7 @@ export class PianoRollController {
       const g = this._keyGeometry(midi, W, H);
       if (g.isBlack) continue;
 
-      kctx.fillStyle = this._resolveKeyFill(midi, false, activeMidis);
+      kctx.fillStyle = this._resolveKeyFill(midi, false, activeHands);
       kctx.fillRect(g.x + 0.4, 1, g.width - 0.8, g.height - 1.5);
 
       kctx.strokeStyle = "#d4d4d8";
@@ -459,7 +724,7 @@ export class PianoRollController {
 
       if (midi % 12 === 0) {
         const oct = Math.floor(midi / 12) - 1;
-        kctx.fillStyle = activeMidis.has(midi) ? "#09090b" : "#71717a";
+        kctx.fillStyle = activeHands.has(midi) ? "#09090b" : "#71717a";
         kctx.font = `500 ${Math.max(8, Math.min(10, whiteW * 0.44))}px Inter, sans-serif`;
         kctx.textAlign = "center";
         kctx.fillText(`C${oct}`, g.x + g.width / 2, H - 5);
@@ -471,7 +736,7 @@ export class PianoRollController {
       const g = this._keyGeometry(midi, W, H);
       if (!g.isBlack) continue;
 
-      kctx.fillStyle = this._resolveKeyFill(midi, true, activeMidis);
+      kctx.fillStyle = this._resolveKeyFill(midi, true, activeHands);
       kctx.beginPath();
       kctx.roundRect(g.x, 1, g.width, g.height, [0, 0, 2.5, 2.5]);
       kctx.fill();
@@ -481,8 +746,8 @@ export class PianoRollController {
   _animate() {
     if (this.playing) {
       let nextBeat = this.currentBeat;
-      if (this.usingToneClock && window.Tone) {
-        const Tone = window.Tone;
+      if (this.usingToneClock && globalThis.Tone) {
+        const Tone = globalThis.Tone;
         const latencySecs = Tone.context.lookAhead + (Tone.context.outputLatency || 0.025);
         const latencyBeats = latencySecs * (this.bpm / 60);
         nextBeat = this.baseBeat + Tone.Transport.ticks / Tone.Transport.PPQ - latencyBeats;

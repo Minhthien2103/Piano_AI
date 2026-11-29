@@ -124,10 +124,10 @@ def get_pipeline_models_metadata() -> list[dict]:
         },
         {
             "stage": "Piano Synth (Browser)",
-            "name": "Tone.js + Salamander Grand Piano",
+            "name": "smplr (Splendid Grand / CP80 / Bright Acoustic) + Tone.js",
             "kind": "WebAudio Sampler",
             "runtime": "Browser Client",
             "module": "src/ui/js/piano_roll.js",
-            "notes": "Latency-compensated 88-key playback.",
+            "notes": "Selectable 88-key sound presets with GT Cause I Love You demo.",
         },
     ]

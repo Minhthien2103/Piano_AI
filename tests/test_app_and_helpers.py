@@ -1,8 +1,11 @@
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
@@ -19,6 +22,7 @@ from src.app.main import (
     build_arg_parser,
     delete_score_session,
     format_music21_note_display,
+    get_demo_piano_sample,
     health_check,
     list_models,
     midi_to_ascii_note,
@@ -151,6 +155,7 @@ class TestPianoAIBackend(unittest.TestCase):
             "/",
             "/api/health",
             "/api/models",
+            "/api/demo/piano-sample",
             "/static/styles.css",
             "/static/js/app.js",
             "/static/js/piano_roll.js",
@@ -356,6 +361,213 @@ class TestPianoAIBackend(unittest.TestCase):
             else:
                 os.environ["PIANO_AI_EMBEDDING_DEVICE"] = prev_dev
             apply_cli_args(parser.parse_args([]))
+
+    def test_piano_roll_preserves_lh_purple_on_active_keys(self):
+        with open(os.path.join("src", "ui", "styles.css"), encoding="utf-8") as fh:
+            css = fh.read()
+        with open(os.path.join("src", "ui", "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        with open(os.path.join("src", "ui", "js", "app.js"), encoding="utf-8") as fh:
+            app_js = fh.read()
+
+        self.assertIn(".dot-lh { background: #a78bfa; }", css)
+        self.assertIn("./piano_roll.js?v=20261129e", app_js)
+        self.assertIn("/static/js/app.js?v=20261129e", html)
+        self.assertIn("/static/styles.css?v=20261129e", html)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed in active environment")
+
+        piano_roll_uri = Path(os.path.abspath(os.path.join("src", "ui", "js", "piano_roll.js"))).as_uri()
+        js_probe = f"""
+globalThis.window = {{ devicePixelRatio: 1, addEventListener() {{}} }};
+globalThis.ResizeObserver = class {{ observe() {{}} }};
+globalThis.requestAnimationFrame = () => 0;
+
+function makeCtx() {{
+  return {{
+    fillStyle: null,
+    strokeStyle: null,
+    globalAlpha: 1,
+    setTransform() {{}},
+    clearRect() {{}},
+    fillRect() {{}},
+    strokeRect() {{}},
+    beginPath() {{}},
+    moveTo() {{}},
+    lineTo() {{}},
+    stroke() {{}},
+    roundRect() {{}},
+    fill() {{}},
+    fillText() {{}},
+  }};
+}}
+function makeCanvas(w, h) {{
+  const ctx = makeCtx();
+  return {{
+    width: w,
+    height: h,
+    getBoundingClientRect: () => ({{ width: w, height: h }}),
+    getContext: () => ctx,
+  }};
+}}
+
+const {{ PianoRollController }} = await import({json.dumps(piano_roll_uri)});
+const ctrl = new PianoRollController({{
+  rollCanvas: makeCanvas(520, 300),
+  keyCanvas: makeCanvas(520, 92),
+}});
+ctrl._cssRollW = 520;
+ctrl._cssRollH = 300;
+ctrl._cssKeyW = 520;
+ctrl._cssKeyH = 92;
+
+const rollRectFills = [];
+const origFill = ctrl.rollCtx.fill.bind(ctrl.rollCtx);
+ctrl.rollCtx.roundRect = function (x, y, w, h) {{
+  this._lastRect = {{ x, y, w, h }};
+}};
+ctrl.rollCtx.fill = function () {{
+  if (this._lastRect) {{
+    rollRectFills.push({{ fillStyle: this.fillStyle, x: this._lastRect.x }});
+    this._lastRect = null;
+  }}
+  return origFill();
+}};
+
+ctrl.loadScore({{
+  tempo_bpm: 120,
+  time_signature: "4/4",
+  total_beats: 8,
+  notes: [
+    {{ midi: 48, note: "C3", part_index: 1, measure: 1, start_beat: 0, duration_beats: 2 }},
+    {{ midi: 49, note: "C#3", part_index: 1, measure: 1, start_beat: 0, duration_beats: 2 }},
+    {{ midi: 72, note: "C5", part_index: 0, measure: 1, start_beat: 0, duration_beats: 2 }},
+    {{ midi: 73, note: "C#5", part_index: 0, measure: 1, start_beat: 0, duration_beats: 2 }},
+    {{ midi: 60, note: "C4", part_index: 0, measure: 1, start_beat: 0, duration_beats: 2 }},
+    {{ midi: 60, note: "C4", part_index: 1, measure: 1, start_beat: 0, duration_beats: 2 }},
+  ],
+}});
+ctrl.currentBeat = 0.5;
+rollRectFills.length = 0;
+
+let capturedHands = null;
+const origResolve = ctrl._resolveKeyFill.bind(ctrl);
+ctrl._resolveKeyFill = (midi, isBlack, activeHands) => {{
+  capturedHands = activeHands;
+  return origResolve(midi, isBlack, activeHands);
+}};
+ctrl.draw();
+
+const assertEq = (a, b, msg) => {{
+  if (a !== b) throw new Error(`${{msg}}: expected ${{b}}, got ${{a}}`);
+}};
+assertEq(origResolve(48, false, capturedHands), "#a78bfa", "LH active white key stays purple");
+assertEq(origResolve(49, true, capturedHands), "#8b5cf6", "LH active black key stays purple");
+assertEq(origResolve(72, false, capturedHands), "#60a5fa", "RH active white key stays blue");
+assertEq(origResolve(73, true, capturedHands), "#3b82f6", "RH active black key stays blue");
+assertEq(origResolve(60, false, capturedHands), "#818cf8", "Dual-hand white key blends");
+assertEq(rollRectFills[0].fillStyle, "#c4b5fd", "Active LH falling bar stays purple");
+assertEq(rollRectFills[2].fillStyle, "#93c5fd", "Active RH falling bar stays blue");
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js_probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node piano_roll probe failed:\n{proc.stderr}\n{proc.stdout}")
+
+    def test_header_sound_dropdown_and_cause_i_love_you_demo(self):
+        demo = asyncio.run(get_demo_piano_sample())
+        self.assertEqual(demo["measures"], 4)
+        self.assertEqual(demo["total_beats"], 16.0)
+        self.assertEqual(len(demo["notes"]), 80)
+        self.assertIn(0, {n["part_index"] for n in demo["notes"]})
+        self.assertIn(1, {n["part_index"] for n in demo["notes"]})
+
+        with open(os.path.join("src", "ui", "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn('id="sound-dropdown"', html)
+        self.assertIn('id="sound-menu"', html)
+        for preset in ("splendid_grand", "bright_acoustic_piano", "electric_piano"):
+            self.assertIn(f'data-sound="{preset}"', html)
+            self.assertIn(f'data-demo-sound="{preset}"', html)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed in active environment")
+
+        piano_roll_uri = Path(os.path.abspath(os.path.join("src", "ui", "js", "piano_roll.js"))).as_uri()
+        demo_json = json.dumps(demo)
+        js_probe = f"""
+const events = [];
+const created = [];
+const stops = [];
+class MockAudioContext {{
+  constructor() {{ this.state = "suspended"; this.currentTime = 1.0; }}
+  async resume() {{ this.state = "running"; }}
+}}
+globalThis.AudioContext = MockAudioContext;
+globalThis.window = {{ devicePixelRatio: 1, addEventListener() {{}} }};
+globalThis.ResizeObserver = class {{ observe() {{}} }};
+globalThis.requestAnimationFrame = () => 0;
+
+function makeMockCanvas(w, h) {{
+  const noop = () => {{}};
+  const ctx = new Proxy({{}}, {{ get: () => noop }});
+  return {{ width: w, height: h, getBoundingClientRect: () => ({{ width: w, height: h }}), getContext: () => ctx }};
+}}
+
+const fakeSmplr = {{
+  SplendidGrandPiano(ctx, opts) {{
+    const starts = [];
+    created.push({{ type: "SplendidGrandPiano", opts, starts }});
+    return {{ ready: Promise.resolve(), start: (n) => starts.push(n), stop: () => stops.push("SplendidGrandPiano") }};
+  }},
+  Soundfont(ctx, opts) {{
+    const starts = [];
+    created.push({{ type: "Soundfont", opts, starts }});
+    return {{ ready: Promise.resolve(), start: (n) => starts.push(n), stop: () => stops.push("Soundfont") }};
+  }},
+  ElectricPiano(ctx, opts) {{
+    const starts = [];
+    created.push({{ type: "ElectricPiano", opts, starts }});
+    return {{ ready: Promise.resolve(), start: (n) => starts.push(n), stop: () => stops.push("ElectricPiano") }};
+  }},
+}};
+
+const {{ PianoRollController }} = await import({json.dumps(piano_roll_uri)});
+const ctrl = new PianoRollController({{
+  rollCanvas: makeMockCanvas(520, 300),
+  keyCanvas: makeMockCanvas(520, 92),
+  smplrLoader: async () => fakeSmplr,
+  onDemoStateChange: (s) => events.push({{ ...s }}),
+}});
+
+const demo = {demo_json};
+await ctrl.playDemoClip("splendid_grand", demo);
+await ctrl.playDemoClip("bright_acoustic_piano", demo);
+await ctrl.playDemoClip("electric_piano", demo);
+ctrl.stopDemo();
+
+if (created.length !== 3) throw new Error(`Expected 3 instruments created, got ${{created.length}}`);
+if (created[1].opts.instrument !== "bright_acoustic_piano") throw new Error("Expected bright_acoustic_piano option");
+if (created[2].opts.instrument !== "CP80") throw new Error("Expected CP80 ElectricPiano option");
+for (const c of created) {{
+  if (c.starts.length !== 80) throw new Error(`Expected 80 demo notes scheduled for ${{c.type}}, got ${{c.starts.length}}`);
+}}
+if (stops.length < 3) throw new Error("Expected stop() called when switching/stopping demos");
+if (events[events.length - 1].status !== "idle") throw new Error("Expected idle state after stopDemo()");
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js_probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node sound demo probe failed:\n{proc.stderr}\n{proc.stdout}")
 
 
 if __name__ == "__main__":

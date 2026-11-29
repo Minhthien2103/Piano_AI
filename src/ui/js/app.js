@@ -3,7 +3,7 @@
  * Explicit session store guarantees clearing or replacing a score resets all UI views cleanly.
  */
 
-import { PianoRollController } from "./piano_roll.js?v=20261128b";
+import { PianoRollController, SOUND_PRESETS, DEFAULT_SOUND_PRESET } from "./piano_roll.js?v=20261129e";
 
 const state = {
   queuedFiles: [],
@@ -16,6 +16,7 @@ const state = {
   recordTimerId: null,
   recordSeconds: 0,
   lastPracticeMeasure: 1,
+  demoClip: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -28,6 +29,11 @@ const dom = {
   btnClearScore: el("btn-clear-score"),
   btnNewUpload: el("btn-new-upload"),
   btnDownloadXml: el("btn-download-xml"),
+  soundDropdown: el("sound-dropdown"),
+  soundTrigger: el("sound-trigger"),
+  soundMenu: el("sound-menu"),
+  soundSelectedLabel: el("sound-selected-label"),
+  soundDemoError: el("sound-demo-error"),
   btnModelsModal: el("btn-models-modal"),
   btnToggleTheme: el("btn-toggle-theme"),
   btnTogglePanel: el("btn-toggle-panel"),
@@ -142,7 +148,113 @@ const pianoRoll = new PianoRollController({
     dom.iconPause.classList.toggle("hidden", !isPlaying);
     dom.labelRollPlay.textContent = isPlaying ? "Pause" : "Play";
   },
+  onDemoStateChange: ({ presetKey, status }) => {
+    updateSoundDemoButtons(presetKey, status);
+  },
 });
+
+/* --------------------------------------------------------------------------
+   Header Piano Sound Dropdown & Live Demo ("Cause I Love You" GT 2 lines)
+   -------------------------------------------------------------------------- */
+function closeSoundMenu() {
+  if (!dom.soundMenu || !dom.soundTrigger) return;
+  dom.soundMenu.classList.add("hidden");
+  dom.soundTrigger.setAttribute("aria-expanded", "false");
+}
+
+function toggleSoundMenu() {
+  if (!dom.soundMenu || !dom.soundTrigger) return;
+  const isHidden = dom.soundMenu.classList.contains("hidden");
+  if (isHidden) closeOmrMenu();
+  dom.soundMenu.classList.toggle("hidden", !isHidden);
+  dom.soundTrigger.setAttribute("aria-expanded", String(isHidden));
+}
+
+function syncSoundPresetUI(presetKey) {
+  const safeKey = SOUND_PRESETS[presetKey] ? presetKey : DEFAULT_SOUND_PRESET;
+  if (!dom.soundMenu) return;
+  dom.soundMenu.querySelectorAll(".sound-option-row").forEach((row) => {
+    const active = row.dataset.sound === safeKey;
+    row.classList.toggle("active", active);
+    row.setAttribute("aria-selected", String(active));
+    if (active && dom.soundSelectedLabel) {
+      dom.soundSelectedLabel.textContent = row.dataset.label || SOUND_PRESETS[safeKey].label;
+    }
+  });
+}
+
+function updateSoundDemoButtons(activeKey, status) {
+  if (!dom.soundMenu) return;
+  dom.soundMenu.querySelectorAll(".btn-sound-demo").forEach((btn) => {
+    const key = btn.dataset.demoSound;
+    const isThis = key === activeKey && status !== "idle";
+    const isLoading = isThis && status === "loading";
+    const isPlaying = isThis && status === "playing";
+    btn.classList.toggle("is-loading", isLoading);
+    btn.classList.toggle("is-playing", isPlaying);
+    const iconEl = btn.querySelector(".demo-icon");
+    const labelEl = btn.querySelector(".demo-label");
+    if (iconEl) iconEl.textContent = isPlaying ? "■" : isLoading ? "…" : "▶";
+    if (labelEl) labelEl.textContent = isPlaying ? "Dừng" : isLoading ? "Đang tải" : "Demo";
+  });
+}
+
+async function ensureDemoClip() {
+  if (state.demoClip) return state.demoClip;
+  const res = await fetch("/api/demo/piano-sample");
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.detail || `Không tải được nhạc demo (${res.status}).`);
+  }
+  state.demoClip = await res.json();
+  return state.demoClip;
+}
+
+async function selectSoundPreset(presetKey) {
+  pianoRoll.stopDemo();
+  dom.soundDemoError?.classList.add("hidden");
+  syncSoundPresetUI(presetKey);
+  closeSoundMenu();
+  await pianoRoll.setSoundPreset(presetKey);
+}
+
+dom.soundTrigger?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleSoundMenu();
+});
+
+dom.soundMenu?.querySelectorAll(".sound-option-row").forEach((row) => {
+  row.addEventListener("click", () => {
+    selectSoundPreset(row.dataset.sound);
+  });
+  row.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      selectSoundPreset(row.dataset.sound);
+    }
+  });
+});
+
+dom.soundMenu?.querySelectorAll(".btn-sound-demo").forEach((btn) => {
+  btn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const key = btn.dataset.demoSound;
+    pianoRoll.unlockAudioContext();
+    dom.soundDemoError?.classList.add("hidden");
+
+    try {
+      const clip = await ensureDemoClip();
+      await pianoRoll.playDemoClip(key, clip);
+    } catch (err) {
+      if (dom.soundDemoError) {
+        dom.soundDemoError.textContent = err.message || "Không phát được demo tiếng đàn.";
+        dom.soundDemoError.classList.remove("hidden");
+      }
+    }
+  });
+});
+
+syncSoundPresetUI(pianoRoll.soundPreset);
 
 /* --------------------------------------------------------------------------
    Theme & Panel Controls
@@ -370,6 +482,7 @@ function closeOmrMenu() {
 function toggleOmrMenu() {
   if (!dom.omrMenu || !dom.omrTrigger || dom.omrDropdown.classList.contains("disabled")) return;
   const isHidden = dom.omrMenu.classList.contains("hidden");
+  if (isHidden) closeSoundMenu();
   dom.omrMenu.classList.toggle("hidden", !isHidden);
   dom.omrTrigger.setAttribute("aria-expanded", String(isHidden));
 }
@@ -410,10 +523,16 @@ document.addEventListener("click", (e) => {
   if (dom.omrDropdown && !dom.omrDropdown.contains(e.target)) {
     closeOmrMenu();
   }
+  if (dom.soundDropdown && !dom.soundDropdown.contains(e.target)) {
+    closeSoundMenu();
+  }
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeOmrMenu();
+  if (e.key === "Escape") {
+    closeOmrMenu();
+    closeSoundMenu();
+  }
 });
 
 function formatEtaLabel(seconds) {

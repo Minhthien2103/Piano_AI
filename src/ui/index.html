@@ -19,7 +19,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261129b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261129e" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js" defer></script>
 </head>
 
@@ -70,6 +70,86 @@
           </svg>
           <span>MusicXML</span>
         </a>
+
+        <!-- Header Piano Sound Selector + Live Demo -->
+        <div id="sound-dropdown" class="model-dropdown sound-dropdown">
+          <button
+            id="sound-trigger"
+            class="model-trigger sound-trigger"
+            type="button"
+            aria-haspopup="listbox"
+            aria-expanded="false"
+            title="Chọn tiếng đàn Piano"
+          >
+            <span class="model-trigger-main">
+              <svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M6 12V4.2l7-1.4v7.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                <circle cx="4.3" cy="12" r="1.8" stroke="currentColor" stroke-width="1.35" />
+                <circle cx="11.3" cy="10.5" r="1.8" stroke="currentColor" stroke-width="1.35" />
+              </svg>
+              <span id="sound-selected-label">Splendid Grand</span>
+            </span>
+            <span class="model-trigger-meta">
+              <svg class="icon-xs model-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M4.2 6.2 8 10l3.8-3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+          </button>
+
+          <div id="sound-menu" class="model-menu sound-menu hidden" role="listbox" aria-label="Chọn tiếng đàn Piano">
+            <div class="sound-menu-head">
+              <span>Tiếng đàn Piano</span>
+              <small>Demo: Cause I Love You</small>
+            </div>
+
+            <div class="sound-option-row active" data-sound="splendid_grand" data-label="Splendid Grand" role="option" aria-selected="true" tabindex="0">
+              <div class="sound-option-info">
+                <div class="model-option-head">
+                  <span class="model-option-title">SplendidGrandPiano</span>
+                  <span class="model-badge model-badge-accent">smplr</span>
+                  <span class="sound-check" aria-hidden="true">✓</span>
+                </div>
+                <span class="model-option-desc">Steinway Grand trầm ấm, dày</span>
+              </div>
+              <button class="btn-sound-demo" type="button" data-demo-sound="splendid_grand" title="Nghe thử 2 dòng đầu Cause I Love You">
+                <span class="demo-icon" aria-hidden="true">▶</span>
+                <span class="demo-label">Demo</span>
+              </button>
+            </div>
+
+            <div class="sound-option-row" data-sound="bright_acoustic_piano" data-label="Bright Acoustic" role="option" aria-selected="false" tabindex="0">
+              <div class="sound-option-info">
+                <div class="model-option-head">
+                  <span class="model-option-title">bright_acoustic_piano</span>
+                  <span class="model-badge">SoundFont</span>
+                  <span class="sound-check" aria-hidden="true">✓</span>
+                </div>
+                <span class="model-option-desc">Âm sáng, rõ từng nốt</span>
+              </div>
+              <button class="btn-sound-demo" type="button" data-demo-sound="bright_acoustic_piano" title="Nghe thử 2 dòng đầu Cause I Love You">
+                <span class="demo-icon" aria-hidden="true">▶</span>
+                <span class="demo-label">Demo</span>
+              </button>
+            </div>
+
+            <div class="sound-option-row" data-sound="electric_piano" data-label="Electric Piano" role="option" aria-selected="false" tabindex="0">
+              <div class="sound-option-info">
+                <div class="model-option-head">
+                  <span class="model-option-title">ElectricPiano</span>
+                  <span class="model-badge">smplr · CP80</span>
+                  <span class="sound-check" aria-hidden="true">✓</span>
+                </div>
+                <span class="model-option-desc">Yamaha CP80 Electric Grand</span>
+              </div>
+              <button class="btn-sound-demo" type="button" data-demo-sound="electric_piano" title="Nghe thử 2 dòng đầu Cause I Love You">
+                <span class="demo-icon" aria-hidden="true">▶</span>
+                <span class="demo-label">Demo</span>
+              </button>
+            </div>
+
+            <div id="sound-demo-error" class="sound-demo-error hidden"></div>
+          </div>
+        </div>
 
         <button id="btn-models-modal" class="btn btn-ghost btn-sm" type="button" title="Danh sách Model trong Pipeline">
           <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -465,7 +545,7 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/app.js?v=20261129c"></script>
+  <script type="module" src="/static/js/app.js?v=20261129e"></script>
 </body>
 
 </html>
