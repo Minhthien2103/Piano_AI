@@ -166,6 +166,7 @@ class TestPhase3AudioPractice(unittest.TestCase):
             js = fh.read()
         self.assertIn('id="practice-hand-dropdown"', html)
         self.assertIn('id="practice-hand-menu"', html)
+        self.assertIn('data-hand="cover"', html)
         self.assertIn('id="res-measure-strip"', html)
         self.assertIn('id="btn-play-practice-range"', html)
         self.assertIn('id="btn-toggle-overlay"', html)
@@ -271,6 +272,83 @@ class TestPhase3AudioPractice(unittest.TestCase):
         self.assertEqual(res_pickup["extra_events"], [])
         self.assertEqual(res_pickup["sequence_accuracy"], 1.0)
         self.assertEqual([m["measure"] for m in res_pickup["measure_summaries"]], [2])
+
+    def test_cover_harmonic_lh_and_two_hand_rh_filter(self):
+        from src.audio.score_follower import filter_detected_notes_for_hand, filter_score_notes_by_hand
+
+        follower = ScoreFollower()
+        # Sheet: M1 is Cmaj9 (LH writes C3-G3-D4-E4, RH plays B4-G5-F#5-D5)
+        #        M2 is Dadd9 (LH writes D3-A3-E4-F#4, RH plays A4-G5-F#5-D5)
+        score_notes = [
+            # Measure 1
+            {"midi": 48, "note": "C3", "start_beat": 0.0, "duration_beats": 0.5, "measure": 1, "part_index": 1},
+            {"midi": 55, "note": "G3", "start_beat": 0.5, "duration_beats": 0.5, "measure": 1, "part_index": 1},
+            {"midi": 62, "note": "D4", "start_beat": 1.0, "duration_beats": 0.5, "measure": 1, "part_index": 1},
+            {"midi": 64, "note": "E4", "start_beat": 1.5, "duration_beats": 2.5, "measure": 1, "part_index": 1},
+            {"midi": 71, "note": "B4", "start_beat": 0.0, "duration_beats": 1.5, "measure": 1, "part_index": 0},
+            {"midi": 79, "note": "G5", "start_beat": 2.0, "duration_beats": 0.5, "measure": 1, "part_index": 0},
+            {"midi": 78, "note": "F#5", "start_beat": 2.5, "duration_beats": 0.5, "measure": 1, "part_index": 0},
+            {"midi": 74, "note": "D5", "start_beat": 3.0, "duration_beats": 1.0, "measure": 1, "part_index": 0},
+            # Measure 2
+            {"midi": 50, "note": "D3", "start_beat": 4.0, "duration_beats": 0.5, "measure": 2, "part_index": 1},
+            {"midi": 57, "note": "A3", "start_beat": 4.5, "duration_beats": 0.5, "measure": 2, "part_index": 1},
+            {"midi": 64, "note": "E4", "start_beat": 5.0, "duration_beats": 0.5, "measure": 2, "part_index": 1},
+            {"midi": 66, "note": "F#4", "start_beat": 5.5, "duration_beats": 2.5, "measure": 2, "part_index": 1},
+            {"midi": 69, "note": "A4", "start_beat": 4.0, "duration_beats": 1.5, "measure": 2, "part_index": 0},
+            {"midi": 79, "note": "G5", "start_beat": 6.0, "duration_beats": 0.5, "measure": 2, "part_index": 0},
+            {"midi": 78, "note": "F#5", "start_beat": 6.5, "duration_beats": 0.5, "measure": 2, "part_index": 0},
+            {"midi": 74, "note": "D5", "start_beat": 7.0, "duration_beats": 1.0, "measure": 2, "part_index": 0},
+        ]
+
+        # Player customizes LH: plays C3 - G3 - C4 - G3 in M1, and octave-shifted D2 - A2 in M2!
+        cover_audio = [
+            {"midi": 48, "start_time": 0.00, "end_time": 0.35, "confidence": 0.85},  # C3
+            {"midi": 71, "start_time": 0.02, "end_time": 0.90, "confidence": 0.88},  # B4
+            {"midi": 55, "start_time": 0.35, "end_time": 0.70, "confidence": 0.85},  # G3
+            {"midi": 60, "start_time": 0.70, "end_time": 1.05, "confidence": 0.85},  # C4 (not in sheet, valid C chord!)
+            {"midi": 55, "start_time": 1.05, "end_time": 1.40, "confidence": 0.85},  # G3 repeat
+            {"midi": 79, "start_time": 1.40, "end_time": 1.72, "confidence": 0.88},  # G5
+            {"midi": 78, "start_time": 1.75, "end_time": 2.08, "confidence": 0.88},  # F#5
+            {"midi": 74, "start_time": 2.10, "end_time": 2.70, "confidence": 0.88},  # D5
+            {"midi": 38, "start_time": 2.80, "end_time": 3.40, "confidence": 0.85},  # D2 (octave down!)
+            {"midi": 69, "start_time": 2.82, "end_time": 3.70, "confidence": 0.88},  # A4
+            {"midi": 45, "start_time": 3.30, "end_time": 4.00, "confidence": 0.85},  # A2 (octave down!)
+            {"midi": 79, "start_time": 4.20, "end_time": 4.52, "confidence": 0.88},  # G5
+            {"midi": 78, "start_time": 4.55, "end_time": 4.88, "confidence": 0.88},  # F#5
+            {"midi": 74, "start_time": 4.90, "end_time": 5.50, "confidence": 0.88},  # D5
+        ]
+
+        # 1) Strict mode penalizes custom LH heavily, whereas Cover mode scores 100%!
+        strict_res = follower.grade_region(cover_audio, score_notes, accompaniment_mode="strict")
+        self.assertLess(strict_res["sequence_accuracy"], 0.75)
+
+        cover_res = follower.grade_region(
+            cover_audio,
+            score_notes,
+            accompaniment_mode="harmonic",
+            full_score_notes=score_notes,
+        )
+        self.assertEqual(cover_res["missing_events"], [])
+        self.assertEqual(cover_res["extra_events"], [])
+        self.assertEqual(cover_res["sequence_accuracy"], 1.0)
+
+        # 2) Dissonant out-of-chord LH note (C#2 = midi 37 during Cmaj9 M1) MUST still be caught!
+        clashing_audio = cover_audio + [{"midi": 37, "start_time": 0.50, "end_time": 0.85, "confidence": 0.85}]
+        clash_res = follower.grade_region(
+            clashing_audio,
+            score_notes,
+            accompaniment_mode="harmonic",
+            full_score_notes=score_notes,
+        )
+        self.assertEqual([e["midi"] for e in clash_res["extra_events"]], [37])
+
+        # 3) RH-only practice on two-hand recording ignores LH bass notes automatically
+        rh_filtered = filter_detected_notes_for_hand(cover_audio, score_notes, hand="rh")
+        rh_score = filter_score_notes_by_hand(score_notes, hand="rh")
+        rh_res = follower.grade_region(rh_filtered, rh_score)
+        self.assertEqual(rh_res["missing_events"], [])
+        self.assertEqual(rh_res["extra_events"], [])
+        self.assertEqual(rh_res["sequence_accuracy"], 1.0)
 
 
 if __name__ == "__main__":

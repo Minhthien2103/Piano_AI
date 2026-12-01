@@ -19,7 +19,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261201f" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261201h" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js" defer></script>
 </head>
 
@@ -389,7 +389,7 @@
           <div class="practice-card">
             <div class="practice-bar">
               <div class="practice-title-group">
-                <span class="section-title">Kiểm tra luyện tập</span>
+                <span class="section-title">Kiểm tra note</span>
                 <select id="practice-measure-select" class="select-sm tabular" aria-label="Ô nhịp mục tiêu">
                   <option value="auto">Tự dò đoạn (DTW)</option>
                 </select>
@@ -419,10 +419,18 @@
                   <div id="practice-hand-menu" class="model-menu hand-menu hidden" role="listbox" aria-label="Chọn tay kiểm tra">
                     <button type="button" class="model-option active" data-hand="both" data-label="Cả 2 tay" data-badge="Full" role="option" aria-selected="true">
                       <div class="model-option-head">
-                        <span class="model-option-title">Cả 2 tay</span>
+                        <span class="model-option-title">Cả 2 tay (Chuẩn Sheet)</span>
                         <span class="model-badge model-badge-accent">Full</span>
                       </div>
-                      <span class="model-option-desc">Tập đồng thời cả 2 tay</span>
+                      <span class="model-option-desc">Chấm chính xác từng nốt cả 2 tay</span>
+                    </button>
+
+                    <button type="button" class="model-option" data-hand="cover" data-label="Đệm tự do" data-badge="Cover" role="option" aria-selected="false">
+                      <div class="model-option-head">
+                        <span class="model-option-title">Cả 2 tay (Tự do)</span>
+                        <span class="model-badge model-badge-accent">Cover</span>
+                      </div>
+                      <span class="model-option-desc">Chuẩn giai điệu RH và hòa âm LH</span>
                     </button>
 
                     <button type="button" class="model-option" data-hand="rh" data-label="Tay phải (RH)" data-badge="RH" role="option" aria-selected="false">
@@ -430,7 +438,7 @@
                         <span class="model-option-title">Tay phải</span>
                         <span class="model-badge">RH</span>
                       </div>
-                      <span class="model-option-desc">Chỉ tập tay phải</span>
+                      <span class="model-option-desc">Chỉ chấm giai điệu RH</span>
                     </button>
 
                     <button type="button" class="model-option" data-hand="lh" data-label="Tay trái (LH)" data-badge="LH" role="option" aria-selected="false">
@@ -438,7 +446,7 @@
                         <span class="model-option-title">Tay trái</span>
                         <span class="model-badge">LH</span>
                       </div>
-                      <span class="model-option-desc">Chỉ tập tay trái</span>
+                      <span class="model-option-desc">Chỉ chấm giai điệu LH</span>
                     </button>
                   </div>
                 </div>
@@ -716,7 +724,7 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/app.js?v=20261201f"></script>
+  <script type="module" src="/static/js/app.js?v=20261201h"></script>
 </body>
 
 </html>

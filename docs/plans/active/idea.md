@@ -3,5 +3,7 @@
 - While the piano rolling, it would be better if the sheet user upload appear at the right side and a bar appear will run through that sheet and sync with the note played on the roll (Easier to tracking the played song on the sheet)
 - The SLM not only talking about the provided sheet, it can suggest also (Like suggest some similar songs to the provided or finding some related song to the user favorite, ... For example: User query "Tôi thích đánh bài Vết mưa, tìm cho tôi các bài mà có kiểu đánh giống vậy" -> It should also suggest some similar genres song)
 - It should has a shop/market thing like where people can go there and select the available song we have (Those .xml will be ready in our Database) so they can learn it immediately instead finding the sheet and give it to us
+- Add SMT++ model as a (ProMax model, it has better accuracy then both the HOMR and Audiveris. Current SMT++: https://huggingface.co/PRAIG/smt-fp-grandstaff/tree/main)
+- Deploy to a GPU server (Modal website GPU server - free 30$/month)
 
 

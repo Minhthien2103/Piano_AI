@@ -828,7 +828,7 @@ export class PianoRollController {
       let ovStatus = null;
 
       if (ov) {
-        const handMatches = ov.hand === "both" || ov.hand === hand;
+        const handMatches = ov.hand === "both" || ov.hand === "cover" || ov.hand === hand;
         if (handMatches) {
           const k = this._noteOverlayKey(n.measure, n.part_index, n.midi, n.start_beat);
           const list = ov.statusMap.get(k);

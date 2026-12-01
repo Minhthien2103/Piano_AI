@@ -472,14 +472,19 @@ def _evaluate_practice_sync(
     target_measure_raw: str,
     target_hand: str = "both",
 ) -> dict[str, Any]:
-    from src.audio.score_follower import ScoreFollower, filter_score_notes_by_hand
+    from src.audio.score_follower import (
+        ScoreFollower,
+        filter_detected_notes_for_hand,
+        filter_score_notes_by_hand,
+    )
 
     hand = (target_hand or "both").strip().lower()
-    if hand not in ("both", "rh", "lh"):
+    if hand not in ("both", "cover", "rh", "lh"):
         hand = "both"
 
     roll_data = session.roll_data
-    hand_notes = filter_score_notes_by_hand(roll_data.get("notes", []), hand=hand)
+    all_score_notes = roll_data.get("notes", [])
+    hand_notes = filter_score_notes_by_hand(all_score_notes, hand=hand)
     if not hand_notes:
         raise ValueError("Bản nhạc hiện tại không có nốt nào thuộc phần tay đã chọn.")
 
@@ -509,6 +514,8 @@ def _evaluate_practice_sync(
         if tmp_wav_path and os.path.exists(tmp_wav_path):
             os.remove(tmp_wav_path)
 
+    eval_detected = filter_detected_notes_for_hand(detected, all_score_notes, hand=hand)
+
     follower = ScoreFollower()
     auto_detected = True
     measure_start = 1
@@ -522,13 +529,13 @@ def _evaluate_practice_sync(
             measure_end = measure_start
             auto_detected = False
         except ValueError:
-            region = follower.find_target_region(detected, roll_data, hand=hand)
+            region = follower.find_target_region(eval_detected, roll_data, hand=hand)
             measure_start = int(region["measure_start"])
             measure_end = int(region["measure_end"])
             alignment_similarity = float(region["similarity"])
             matched = bool(region["matched"])
     else:
-        region = follower.find_target_region(detected, roll_data, hand=hand)
+        region = follower.find_target_region(eval_detected, roll_data, hand=hand)
         measure_start = int(region["measure_start"])
         measure_end = int(region["measure_end"])
         alignment_similarity = float(region["similarity"])
@@ -551,17 +558,19 @@ def _evaluate_practice_sync(
         trailing_notes = [n for n in next_m_all if float(n["start_beat"]) <= next_start_beat + 2.0]
 
     midi_spelling: dict[int, str] = {}
-    for n in region_notes + leading_notes + trailing_notes:
+    for n in all_score_notes:
         m_val = int(n["midi"])
         if m_val not in midi_spelling:
             midi_spelling[m_val] = format_music21_note_display(n.get("note", ""), m_val)
 
     grade_res = follower.grade_region(
-        detected,
+        eval_detected,
         region_notes,
         midi_spelling=midi_spelling,
         leading_notes=leading_notes,
         trailing_notes=trailing_notes,
+        accompaniment_mode="harmonic" if hand == "cover" else "strict",
+        full_score_notes=all_score_notes,
     )
     seq_acc = float(grade_res["sequence_accuracy"])
     if not auto_detected:

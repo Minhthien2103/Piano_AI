@@ -891,11 +891,11 @@ code {
 
 /* Active Studio View */
 .studio-view {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  padding-bottom: 6px;
 }
 
 /* Summary Metrics Strip */
@@ -953,8 +953,8 @@ code {
 
 /* Piano Roll Card */
 .roll-card {
-  flex: 1;
-  min-height: 320px;
+  flex: 0 0 auto;
+  height: clamp(440px, calc(100vh - 230px), 880px);
   display: flex;
   flex-direction: column;
   background: var(--bg-surface);

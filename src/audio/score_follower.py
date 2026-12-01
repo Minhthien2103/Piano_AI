@@ -11,13 +11,48 @@ def _midi_to_ascii(midi_num: int) -> str:
 
 
 def filter_score_notes_by_hand(notes: list[dict[str, Any]], hand: str = "both") -> list[dict[str, Any]]:
-    """Filter score roll notes by hand ('both', 'rh', or 'lh')."""
+    """Filter score roll notes by hand ('both', 'cover', 'rh', or 'lh')."""
     mode = (hand or "both").strip().lower()
     if mode == "rh":
         return [n for n in notes if int(n.get("part_index", 0)) == 0]
     if mode == "lh":
         return [n for n in notes if int(n.get("part_index", 0)) != 0]
     return list(notes)
+
+
+def filter_detected_notes_for_hand(
+    detected_notes: list[dict[str, Any]],
+    all_score_notes: list[dict[str, Any]],
+    hand: str = "both",
+) -> list[dict[str, Any]]:
+    """
+    When grading single-hand practice ('rh' or 'lh') on a recording where the user played
+    both hands together, strip out clear opposite-hand accompaniment/melody register notes
+    so they are not falsely penalized as 'extra' errors.
+    """
+    mode = (hand or "both").strip().lower()
+    if mode not in ("rh", "lh") or not detected_notes or not all_score_notes:
+        return list(detected_notes)
+
+    rh_midis = [int(n["midi"]) for n in all_score_notes if int(n.get("part_index", 0)) == 0]
+    lh_midis = [int(n["midi"]) for n in all_score_notes if int(n.get("part_index", 0)) != 0]
+    if not rh_midis or not lh_midis:
+        return list(detected_notes)
+
+    if mode == "rh":
+        # Ignore bass notes strictly below RH range (leaving a 2-semitone margin around lowest RH note)
+        rh_floor = min(rh_midis) - 2
+        lh_upper = int(np.percentile(lh_midis, 85))
+        cutoff = min(rh_floor, lh_upper + 1)
+        filtered = [d for d in detected_notes if int(d["midi"]) >= cutoff]
+        return filtered if filtered else list(detected_notes)
+
+    # mode == "lh": ignore treble melody notes strictly above LH range
+    lh_ceil = max(lh_midis) + 2
+    rh_lower = int(np.percentile(rh_midis, 15))
+    cutoff = max(lh_ceil, rh_lower - 1)
+    filtered = [d for d in detected_notes if int(d["midi"]) <= cutoff]
+    return filtered if filtered else list(detected_notes)
 
 
 def group_audio_notes_into_clusters(
@@ -174,6 +209,105 @@ def _compute_cost_matrix(
     return cost
 
 
+def _compute_cover_cost_matrix(
+    audio_clusters: list[dict[str, Any]],
+    score_clusters: list[dict[str, Any]],
+) -> np.ndarray:
+    """
+    Melody-anchored + Pitch-Class LH cost matrix for Cover / Free-Accompaniment mode:
+    Right-hand melody notes match on exact MIDI while Left-hand accompaniment matches on
+    pitch class (midi % 12) with forgiving weighting when the player simplifies arpeggios.
+    """
+    n = len(audio_clusters)
+    m = len(score_clusters)
+    cost = np.empty((n, m), dtype=np.float64)
+
+    sc_meta = []
+    for sc in score_clusters:
+        rh_set = frozenset(int(e["midi"]) for e in sc["events"] if int(e.get("part_index", 0)) == 0)
+        lh_pcs = frozenset(int(e["midi"]) % 12 for e in sc["events"] if int(e.get("part_index", 0)) != 0)
+        sc_meta.append((rh_set, lh_pcs))
+
+    for i, ac in enumerate(audio_clusters):
+        a_set = ac["midi_set"]
+        a_pcs = frozenset(x % 12 for x in a_set)
+        for j, (rh_set, lh_pcs) in enumerate(sc_meta):
+            if rh_set and lh_pcs:
+                rh_hits = len(a_set & rh_set) / len(rh_set)
+                lh_hits = len(a_pcs & lh_pcs) / len(lh_pcs)
+                sim = 0.72 * rh_hits + 0.28 * lh_hits
+                cost[i, j] = max(0.0, 1.0 - sim)
+            elif rh_set:
+                rh_hits = len(a_set & rh_set) / len(rh_set)
+                extra_hi = sum(1 for x in a_set if x not in rh_set and x >= min(rh_set) - 2)
+                sim = rh_hits - 0.18 * min(extra_hi, 2)
+                cost[i, j] = min(1.0, max(0.0, 1.0 - sim))
+            elif lh_pcs:
+                # Pure accompaniment beat (e.g. LH arpeggio fill while RH sustains)
+                lh_hits = len(a_pcs & lh_pcs) / max(min(len(a_pcs), len(lh_pcs)), 1)
+                cost[i, j] = max(0.08, 1.0 - 0.85 * lh_hits)
+            else:
+                cost[i, j] = 1.0
+    return cost
+
+
+def _build_harmonic_profile(
+    score_notes: list[dict[str, Any]],
+) -> tuple[dict[int, set[int]], dict[int, int]]:
+    """
+    Infer per-measure consonant chord pitch-classes (0..11) and accompaniment register ceiling
+    so custom Left-Hand patterns (octave shifts, Alberti 1-5-8-5, block chords) in the right
+    harmony are accepted while out-of-chord wrong notes are still flagged.
+    """
+    pc_counts: dict[int, int] = {}
+    by_measure: dict[int, list[dict[str, Any]]] = {}
+    for n in score_notes:
+        midi = int(n["midi"])
+        pc = midi % 12
+        pc_counts[pc] = pc_counts.get(pc, 0) + 1
+        by_measure.setdefault(int(n.get("measure", 1)), []).append(n)
+
+    scale_pcs = {pc for pc, cnt in pc_counts.items() if cnt >= 2} or set(pc_counts.keys())
+
+    valid_pcs_by_m: dict[int, set[int]] = {}
+    lh_ceiling_by_m: dict[int, int] = {}
+
+    for m_num, m_notes in by_measure.items():
+        lh_m = [n for n in m_notes if int(n.get("part_index", 0)) != 0]
+        rh_m = [n for n in m_notes if int(n.get("part_index", 0)) == 0]
+
+        pcs = {int(n["midi"]) % 12 for n in lh_m}
+        for rn in rh_m:
+            if float(rn.get("duration_beats", 0.5)) >= 1.0 or not lh_m:
+                pcs.add(int(rn["midi"]) % 12)
+
+        if lh_m:
+            bass_root_pc = min(int(n["midi"]) for n in lh_m) % 12
+            for interval in (3, 4, 7):
+                cand_pc = (bass_root_pc + interval) % 12
+                if cand_pc in scale_pcs:
+                    pcs.add(cand_pc)
+
+        if not pcs:
+            pcs = set(scale_pcs)
+        valid_pcs_by_m[m_num] = pcs
+
+        if lh_m and rh_m:
+            max_lh = max(int(n["midi"]) for n in lh_m)
+            min_rh = min(int(n["midi"]) for n in rh_m)
+            # Allow LH voicings up to C4-E4 (~64) or max_lh+3, but never into high RH melody register
+            lh_ceiling_by_m[m_num] = min(max(max_lh + 3, min_rh - 1, 64), max(min_rh, 65))
+        elif rh_m:
+            min_rh = min(int(n["midi"]) for n in rh_m)
+            lh_ceiling_by_m[m_num] = max(min_rh - 1, 62)
+        elif lh_m:
+            lh_ceiling_by_m[m_num] = max(max(int(n["midi"]) for n in lh_m) + 5, 67)
+        else:
+            lh_ceiling_by_m[m_num] = 64
+
+    return valid_pcs_by_m, lh_ceiling_by_m
+
+
 def _iterative_dtw(cost_matrix: np.ndarray) -> tuple[float, list[tuple[int, int]]]:
     """
     Compute cumulative distance and warp path using iterative librosa.sequence.dtw,
@@ -229,7 +363,7 @@ class ScoreFollower:
         onset_tol_sec: float = 0.055,
         beat_tol: float = 0.08,
         fast_run_tol_sec: float = 0.060,
-        max_window_measures: int = 32,
+        max_window_measures: int = 160,
         rejection_threshold: float = 0.65,
     ):
         self.onset_tol_sec = onset_tol_sec
@@ -249,7 +383,10 @@ class ScoreFollower:
         inside roll_data for detected_notes, returning measure bounds and confidence.
         """
         raw_notes = (roll_data or {}).get("notes") or []
-        score_notes = filter_score_notes_by_hand(raw_notes, hand=hand)
+        mode = (hand or "both").strip().lower()
+        is_cover = mode == "cover"
+        score_notes = filter_score_notes_by_hand(raw_notes, hand="both" if is_cover else mode)
+        eff_detected = filter_detected_notes_for_hand(detected_notes, raw_notes, hand=mode)
         if not score_notes:
             return {
                 "measure_start": 1,
@@ -265,7 +402,7 @@ class ScoreFollower:
             measure_map.setdefault(int(note["measure"]), []).append(note)
 
         sorted_measures = sorted(measure_map.keys())
-        if not detected_notes:
+        if not eff_detected:
             m0 = sorted_measures[0]
             return {
                 "measure_start": m0,
@@ -276,7 +413,7 @@ class ScoreFollower:
                 "empty_hand": False,
             }
 
-        audio_clusters = group_audio_notes_into_clusters(detected_notes, onset_tol_sec=self.onset_tol_sec)
+        audio_clusters = group_audio_notes_into_clusters(eff_detected, onset_tol_sec=self.onset_tol_sec)
         n_audio = len(audio_clusters)
         if n_audio == 0:
             m0 = sorted_measures[0]
@@ -300,8 +437,10 @@ class ScoreFollower:
         best_cost = float("inf")
 
         num_measures = len(sorted_measures)
-        min_compatible = max(1, int(n_audio * 0.35) - 1)
-        max_compatible = max(int(n_audio * 2.2) + 2, n_audio + 6)
+        min_compatible = max(1, int(n_audio * (0.25 if is_cover else 0.35)) - 1)
+        max_compatible = max(int(n_audio * (2.8 if is_cover else 2.2)) + 4, n_audio + 6)
+        len_weight = 0.20 if is_cover else 0.35
+        cost_fn = _compute_cover_cost_matrix if is_cover else _compute_cost_matrix
 
         for i in range(num_measures):
             win_clusters: list[dict[str, Any]] = []
@@ -317,10 +456,10 @@ class ScoreFollower:
                 if n_score > max_compatible:
                     break
 
-                cost_matrix = _compute_cost_matrix(audio_clusters, win_clusters)
+                cost_matrix = cost_fn(audio_clusters, win_clusters)
                 total_cost, wp = _iterative_dtw(cost_matrix)
                 avg_dtw = total_cost / max(len(wp), 1)
-                len_penalty = 0.35 * abs(n_audio - n_score) / max(n_audio, n_score)
+                len_penalty = len_weight * abs(n_audio - n_score) / max(n_audio, n_score)
                 combined_cost = avg_dtw + len_penalty
 
                 if combined_cost < best_cost:
@@ -331,10 +470,10 @@ class ScoreFollower:
         if best_cost == float("inf"):
             all_clusters = [c for m in sorted_measures for c in clusters_by_measure[m]]
             if all_clusters and n_audio > len(all_clusters):
-                cm = _compute_cost_matrix(audio_clusters, all_clusters)
+                cm = cost_fn(audio_clusters, all_clusters)
                 total_cost, wp = _iterative_dtw(cm)
                 avg_dtw = total_cost / max(len(wp), 1)
-                len_penalty = 0.35 * abs(n_audio - len(all_clusters)) / max(n_audio, len(all_clusters))
+                len_penalty = len_weight * abs(n_audio - len(all_clusters)) / max(n_audio, len(all_clusters))
                 best_cost = avg_dtw + len_penalty
                 best_start = sorted_measures[0]
                 best_end = sorted_measures[-1]
@@ -343,15 +482,26 @@ class ScoreFollower:
                     sc = clusters_by_measure[m]
                     if not sc:
                         continue
-                    cm = _compute_cost_matrix(audio_clusters, sc)
+                    cm = cost_fn(audio_clusters, sc)
                     total_cost, wp = _iterative_dtw(cm)
                     avg_dtw = total_cost / max(len(wp), 1)
-                    len_penalty = 0.35 * abs(n_audio - len(sc)) / max(n_audio, len(sc))
+                    len_penalty = len_weight * abs(n_audio - len(sc)) / max(n_audio, len(sc))
                     combined = avg_dtw + len_penalty
                     if combined < best_cost:
                         best_cost = combined
                         best_start = m
                         best_end = m
+
+        # In Cover mode, cross-check pure melody alignment so simplified/dense LH never skews end measure
+        if is_cover:
+            rh_only_notes = filter_score_notes_by_hand(raw_notes, hand="rh")
+            lh_only_notes = filter_score_notes_by_hand(raw_notes, hand="lh")
+            if rh_only_notes and lh_only_notes:
+                mel_res = self.find_target_region(detected_notes, roll_data, hand="rh")
+                if mel_res["matched"] and mel_res["distance"] + 0.04 < best_cost:
+                    best_start = int(mel_res["measure_start"])
+                    best_end = int(mel_res["measure_end"])
+                    best_cost = float(mel_res["distance"])
 
         clamped_cost = min(max(float(best_cost), 0.0), 1.0)
         similarity = round(max(0.0, 1.0 - clamped_cost), 3)
@@ -381,14 +531,18 @@ class ScoreFollower:
         midi_spelling: dict[int, str] | None = None,
         leading_notes: list[dict[str, Any]] | None = None,
         trailing_notes: list[dict[str, Any]] | None = None,
+        accompaniment_mode: str = "strict",
+        full_score_notes: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """
         Align detected audio notes against target score notes in temporal order using DTW,
         allowing minor <=60ms ordering tolerance inside simultaneous chords or fast runs
-        without collapsing note multiplicity. Optional leading_notes / trailing_notes absorb
-        pickup notes just before measure_start and resolved downbeat/carry-over notes just
-        after measure_end without penalizing unplayed notes in adjacent measures.
+        without collapsing note multiplicity.
+        - accompaniment_mode="strict": both hands require exact MIDI note-for-note matching.
+        - accompaniment_mode="harmonic" ("Cover / Đệm tự do"): Right Hand requires exact MIDI
+          melody matching while Left Hand evaluates chord/pitch-class harmony per measure.
         """
+        is_harmonic_lh = (accompaniment_mode or "strict").strip().lower() == "harmonic"
         spelling = dict(midi_spelling or {})
         for group in (target_score_notes, leading_notes or [], trailing_notes or []):
             for n in group:
@@ -505,7 +659,8 @@ class ScoreFollower:
                 "sequence_accuracy": 0.0,
             }
 
-        cost_matrix = _compute_cost_matrix(audio_clusters, score_clusters)
+        cost_fn = _compute_cover_cost_matrix if is_harmonic_lh else _compute_cost_matrix
+        cost_matrix = cost_fn(audio_clusters, score_clusters)
         _, wp = _iterative_dtw(cost_matrix)
 
         aligned_by_score: dict[int, list[int]] = {j: [] for j in range(len(score_clusters))}
@@ -521,7 +676,11 @@ class ScoreFollower:
         correct_events: list[dict[str, Any]] = []
         missing_events: list[dict[str, Any]] = []
         note_feedback: list[dict[str, Any]] = []
+        pending_lh_by_measure: dict[int, list[dict[str, Any]]] = {}
+        played_lh_count_by_measure: dict[int, int] = {}
+        played_lh_pcs_by_measure: dict[int, set[int]] = {}
 
+        # Pass 1: Match RH melody strictly (and exact LH hits first so exact LH bars turn green)
         for s_idx, sc in enumerate(score_clusters):
             base_indices = sorted(aligned_by_score[s_idx])
             cand_indices = list(base_indices)
@@ -536,8 +695,15 @@ class ScoreFollower:
                         cand_indices.append(a_idx + 1)
             cand_indices.sort()
 
-            for expected_ev in sc["events"]:
+            ordered_expected = sorted(
+                sc["events"],
+                key=lambda ev: (0 if int(ev.get("part_index", 0)) == 0 else 1, int(ev["midi"])),
+            )
+
+            for expected_ev in ordered_expected:
                 exp_midi = int(expected_ev["midi"])
+                part_idx = int(expected_ev.get("part_index", 0))
+                m_num = int(expected_ev.get("measure", 1))
                 matched_id: int | None = None
                 matched_a_idx: int | None = None
                 for a_idx in cand_indices:
@@ -555,20 +721,43 @@ class ScoreFollower:
                     consumed_audio_ids.add(matched_id)  # type: ignore[arg-type]
                     matched_audio_indices.append(matched_a_idx)  # type: ignore[arg-type]
                     correct_events.append(_fmt(exp_midi))
+                    if part_idx != 0:
+                        played_lh_count_by_measure[m_num] = played_lh_count_by_measure.get(m_num, 0) + 1
+                        played_lh_pcs_by_measure.setdefault(m_num, set()).add(exp_midi % 12)
+                    note_feedback.append(
+                        {
+                            "midi": exp_midi,
+                            "note": _fmt(exp_midi)["note"],
+                            "start_beat": round(float(expected_ev.get("start_beat", sc["beat"])), 4),
+                            "duration_beats": round(float(expected_ev.get("duration_beats", 0.25)), 4),
+                            "measure": m_num,
+                            "part_index": part_idx,
+                            "status": "correct",
+                        }
+                    )
+                elif is_harmonic_lh and part_idx != 0:
+                    pending_lh_by_measure.setdefault(m_num, []).append(
+                        {
+                            "midi": exp_midi,
+                            "start_beat": round(float(expected_ev.get("start_beat", sc["beat"])), 4),
+                            "duration_beats": round(float(expected_ev.get("duration_beats", 0.25)), 4),
+                            "measure": m_num,
+                            "part_index": part_idx,
+                        }
+                    )
                 else:
                     missing_events.append(_fmt(exp_midi))
-
-                note_feedback.append(
-                    {
-                        "midi": exp_midi,
-                        "note": _fmt(exp_midi)["note"],
-                        "start_beat": round(float(expected_ev.get("start_beat", sc["beat"])), 4),
-                        "duration_beats": round(float(expected_ev.get("duration_beats", 0.25)), 4),
-                        "measure": int(expected_ev.get("measure", 1)),
-                        "part_index": int(expected_ev.get("part_index", 0)),
-                        "status": "correct" if is_ok else "missing",
-                    }
-                )
+                    note_feedback.append(
+                        {
+                            "midi": exp_midi,
+                            "note": _fmt(exp_midi)["note"],
+                            "start_beat": round(float(expected_ev.get("start_beat", sc["beat"])), 4),
+                            "duration_beats": round(float(expected_ev.get("duration_beats", 0.25)), 4),
+                            "measure": m_num,
+                            "part_index": part_idx,
+                            "status": "missing",
+                        }
+                    )
 
         # Absorb legitimate boundary pickup (measure_start - 1) and carry-over downbeat (measure_end + 1)
         if matched_audio_indices:
@@ -688,6 +877,81 @@ class ScoreFollower:
 
         extra_events: list[dict[str, Any]] = []
         ghost_notes: list[dict[str, Any]] = []
+
+        if is_harmonic_lh:
+            ref_harmony_notes = list(full_score_notes or []) or (
+                list(target_score_notes) + list(leading_notes or []) + list(trailing_notes or [])
+            )
+            valid_pcs_by_m, lh_ceiling_by_m = _build_harmonic_profile(ref_harmony_notes)
+
+            for a_idx, ac in enumerate(audio_clusters):
+                est_b = est_audio_beats[a_idx]
+                est_m = _measure_at_beat(est_b)
+                # Also allow slight anticipation/carry-over within 0.45 beats of adjacent measure barline
+                cand_measures = [est_m]
+                cur_bounds = measure_bounds.get(est_m)
+                if cur_bounds:
+                    if est_b - cur_bounds[0] <= 0.45 and (est_m - 1) in valid_pcs_by_m:
+                        cand_measures.append(est_m - 1)
+                    if cur_bounds[1] - est_b <= 0.45 and (est_m + 1) in valid_pcs_by_m:
+                        cand_measures.append(est_m + 1)
+
+                for aud_ev in ac["events"]:
+                    eid = int(aud_ev["_event_id"])
+                    if eid in consumed_audio_ids:
+                        continue
+                    m_val = int(aud_ev["midi"])
+                    pc = m_val % 12
+                    matched_harm_m: int | None = None
+                    for cm in cand_measures:
+                        ceil_m = lh_ceiling_by_m.get(cm, 64)
+                        if m_val <= ceil_m and pc in valid_pcs_by_m.get(cm, set()):
+                            matched_harm_m = cm
+                            break
+                    if matched_harm_m is not None:
+                        consumed_audio_ids.add(eid)
+                        correct_events.append(_fmt(m_val))
+                        played_lh_count_by_measure[est_m] = played_lh_count_by_measure.get(est_m, 0) + 1
+                        played_lh_pcs_by_measure.setdefault(est_m, set()).add(pc)
+
+            # Resolve deferred sheet LH notes:
+            # - Light up sheet LH notes whose pitch class was covered in that measure
+            # - Leave rearranged/omitted arpeggio tones unpenalized if the player played valid LH harmony
+            # - Flag only the bass root if the player completely dropped Left Hand in a measure
+            for m_num, pend_list in sorted(pending_lh_by_measure.items()):
+                covered_pcs = played_lh_pcs_by_measure.get(m_num, set())
+                lh_cnt = played_lh_count_by_measure.get(m_num, 0)
+                if lh_cnt > 0:
+                    for pev in pend_list:
+                        if (pev["midi"] % 12) in covered_pcs:
+                            note_feedback.append(
+                                {
+                                    "midi": pev["midi"],
+                                    "note": _fmt(pev["midi"])["note"],
+                                    "start_beat": pev["start_beat"],
+                                    "duration_beats": pev["duration_beats"],
+                                    "measure": pev["measure"],
+                                    "part_index": pev["part_index"],
+                                    "status": "correct",
+                                }
+                            )
+                elif pend_list:
+                    bass_ev = min(pend_list, key=lambda x: (x["start_beat"], x["midi"]))
+                    missing_events.append(_fmt(bass_ev["midi"]))
+                    note_feedback.append(
+                        {
+                            "midi": bass_ev["midi"],
+                            "note": _fmt(bass_ev["midi"])["note"],
+                            "start_beat": bass_ev["start_beat"],
+                            "duration_beats": bass_ev["duration_beats"],
+                            "measure": bass_ev["measure"],
+                            "part_index": bass_ev["part_index"],
+                            "status": "missing",
+                        }
+                    )
+
+            note_feedback.sort(key=lambda x: (x["start_beat"], x["part_index"], x["midi"]))
+
         for a_idx, ac in enumerate(audio_clusters):
             est_b = est_audio_beats[a_idx]
             est_m = _measure_at_beat(est_b)

@@ -3,7 +3,7 @@
  * Explicit session store guarantees clearing or replacing a score resets all UI views cleanly.
  */
 
-import { PianoRollController, SOUND_PRESETS, DEFAULT_SOUND_PRESET } from "./piano_roll.js?v=20261201c";
+import { PianoRollController, SOUND_PRESETS, DEFAULT_SOUND_PRESET } from "./piano_roll.js?v=20261201g";
 import { SheetViewController } from "./sheet_view.js?v=20261201c";
 
 const state = {
@@ -1210,6 +1210,7 @@ dom.practiceFileInput.addEventListener("change", (e) => {
 
 const HAND_LABELS = {
   both: "Cả 2 tay",
+  cover: "Đệm tự do (Cover)",
   rh: "Tay phải",
   lh: "Tay trái",
 };
@@ -1242,7 +1243,7 @@ function selectPracticeHand(handKey) {
       if (dom.practiceHandLabel) dom.practiceHandLabel.textContent = opt.dataset.label || safeKey;
       if (dom.practiceHandBadge) {
         dom.practiceHandBadge.textContent = opt.dataset.badge || "";
-        dom.practiceHandBadge.classList.toggle("model-badge-accent", safeKey === "both");
+        dom.practiceHandBadge.classList.toggle("model-badge-accent", safeKey === "both" || safeKey === "cover");
       }
     }
   });
@@ -1420,6 +1421,9 @@ function renderPracticeResult(result) {
   }
 
   dom.practiceResult.classList.remove("hidden");
+  requestAnimationFrame(() => {
+    dom.practiceResult.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  });
 }
 
 dom.btnJumpDetected.addEventListener("click", () => {
