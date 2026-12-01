@@ -19,7 +19,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261130b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261201a" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js" defer></script>
 </head>
 
@@ -422,23 +422,23 @@
                         <span class="model-option-title">Cả 2 tay</span>
                         <span class="model-badge model-badge-accent">Full</span>
                       </div>
-                      <span class="model-option-desc">So khớp đồng thời cả tay phải và tay trái</span>
+                      <span class="model-option-desc">Tập đồng thời cả 2 tay</span>
                     </button>
 
                     <button type="button" class="model-option" data-hand="rh" data-label="Tay phải (RH)" data-badge="RH" role="option" aria-selected="false">
                       <div class="model-option-head">
-                        <span class="model-option-title">Tay phải (RH)</span>
+                        <span class="model-option-title">Tay phải</span>
                         <span class="model-badge">RH</span>
                       </div>
-                      <span class="model-option-desc">Chỉ chấm phần giai điệu tay phải (tập tách tay)</span>
+                      <span class="model-option-desc">Chỉ tập tay phải</span>
                     </button>
 
                     <button type="button" class="model-option" data-hand="lh" data-label="Tay trái (LH)" data-badge="LH" role="option" aria-selected="false">
                       <div class="model-option-head">
-                        <span class="model-option-title">Tay trái (LH)</span>
+                        <span class="model-option-title">Tay trái</span>
                         <span class="model-badge">LH</span>
                       </div>
-                      <span class="model-option-desc">Chỉ chấm phần đệm tay trái (tập tách tay)</span>
+                      <span class="model-option-desc">Chỉ tập tay trái</span>
                     </button>
                   </div>
                 </div>
@@ -471,21 +471,34 @@
 
             <div id="practice-error" class="alert alert-error alert-compact hidden"></div>
 
-            <!-- Practice evaluation result -->
+            <!-- Practice evaluation result (Visual Piano Roll Overlay + Measure Map) -->
             <div id="practice-result" class="practice-result hidden">
               <div class="practice-result-head">
                 <div class="practice-summary">
-                  <button id="btn-jump-detected" class="measure-jump-btn tabular" type="button" title="Nhảy Piano Roll tới ô nhịp này">
+                  <span id="res-score-badge" class="score-grade-pill tabular">Đạt 0%</span>
+                  <button id="btn-jump-detected" class="measure-jump-btn tabular" type="button" title="Nhảy Piano Roll về đầu đoạn vừa đánh">
                     <span id="res-measure-num">Ô nhịp 1</span> →
                   </button>
                   <span id="res-mode-tag" class="muted-note"></span>
                 </div>
 
-                <div class="practice-counts tabular">
-                  <span class="stat-pill stat-ok">Đúng <strong id="res-correct-count">0</strong></span>
-                  <span class="stat-pill stat-err">Thiếu <strong id="res-missing-count">0</strong></span>
-                  <span class="stat-pill stat-warn">Dư <strong id="res-extra-count">0</strong></span>
-                  <button id="btn-close-practice-res" class="btn-icon btn-icon-xs" type="button" title="Ẩn kết quả">
+                <div class="practice-actions-bar">
+                  <div class="overlay-legend tabular" title="Màu hiển thị trực tiếp trên Piano Roll">
+                    <span class="ov-key ov-ok"><i></i>Đúng <strong id="res-correct-count">0</strong></span>
+                    <span class="ov-key ov-miss"><i></i>Thiếu <strong id="res-missing-count">0</strong></span>
+                    <span class="ov-key ov-extra"><i></i>Nhầm <strong id="res-extra-count">0</strong></span>
+                  </div>
+
+                  <button id="btn-play-practice-range" class="btn btn-outline btn-xs" type="button" title="Chạy mẫu đoạn vừa đánh trên Piano Roll">
+                    ▶ Mẫu đoạn này
+                  </button>
+                  <button id="btn-play-recorded-audio" class="btn btn-ghost btn-xs hidden" type="button" title="Nghe lại file thu âm của bạn">
+                    🔊 Nghe bản thu
+                  </button>
+                  <button id="btn-toggle-overlay" class="btn btn-ghost btn-xs" type="button" title="Ẩn / hiện màu chấm lỗi để xem lại bản nhạc gốc">
+                    Ẩn màu lỗi
+                  </button>
+                  <button id="btn-close-practice-res" class="btn-icon btn-icon-xs" type="button" title="Đóng kết quả &amp; về Piano Roll gốc">
                     <svg class="icon-xs" viewBox="0 0 14 14" fill="none">
                       <path d="M3.5 3.5l7 7M10.5 3.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
                     </svg>
@@ -493,19 +506,10 @@
                 </div>
               </div>
 
-              <div class="practice-notes-grid">
-                <div class="note-row">
-                  <span class="note-row-label">Đúng</span>
-                  <div id="res-correct-notes" class="note-chips"></div>
-                </div>
-                <div class="note-row">
-                  <span class="note-row-label">Thiếu</span>
-                  <div id="res-missing-notes" class="note-chips"></div>
-                </div>
-                <div class="note-row">
-                  <span class="note-row-label">Đánh dư</span>
-                  <div id="res-extra-notes" class="note-chips"></div>
-                </div>
+              <div class="measure-map-row">
+                <span class="measure-map-label">Ô nhịp:</span>
+                <div id="res-measure-strip" class="measure-strip"></div>
+                <button id="btn-focus-selected-measure" class="link-btn hidden" type="button"></button>
               </div>
             </div>
           </div>
@@ -607,7 +611,7 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/app.js?v=20261130b"></script>
+  <script type="module" src="/static/js/app.js?v=20261201b"></script>
 </body>
 
 </html>

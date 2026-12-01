@@ -3,7 +3,7 @@
  * Explicit session store guarantees clearing or replacing a score resets all UI views cleanly.
  */
 
-import { PianoRollController, SOUND_PRESETS, DEFAULT_SOUND_PRESET } from "./piano_roll.js?v=20261130b";
+import { PianoRollController, SOUND_PRESETS, DEFAULT_SOUND_PRESET } from "./piano_roll.js?v=20261201b";
 
 const state = {
   queuedFiles: [],
@@ -16,6 +16,9 @@ const state = {
   recordTimerId: null,
   recordSeconds: 0,
   lastPracticeMeasure: 1,
+  lastPracticeRange: null, // { startBeat, endBeat, selectedMeasure }
+  recordedAudioUrl: null,
+  recordedAudioPlayer: null,
   practiceHand: "both",
   prevVolume: 85,
   demoClip: null,
@@ -106,15 +109,18 @@ const dom = {
   practiceFileInput: el("practice-file-input"),
   practiceError: el("practice-error"),
   practiceResult: el("practice-result"),
+  resScoreBadge: el("res-score-badge"),
   btnJumpDetected: el("btn-jump-detected"),
   resMeasureNum: el("res-measure-num"),
   resModeTag: el("res-mode-tag"),
   resCorrectCount: el("res-correct-count"),
   resMissingCount: el("res-missing-count"),
   resExtraCount: el("res-extra-count"),
-  resCorrectNotes: el("res-correct-notes"),
-  resMissingNotes: el("res-missing-notes"),
-  resExtraNotes: el("res-extra-notes"),
+  btnPlayPracticeRange: el("btn-play-practice-range"),
+  btnPlayRecordedAudio: el("btn-play-recorded-audio"),
+  btnToggleOverlay: el("btn-toggle-overlay"),
+  resMeasureStrip: el("res-measure-strip"),
+  btnFocusSelectedMeasure: el("btn-focus-selected-measure"),
   btnClosePracticeRes: el("btn-close-practice-res"),
 
   // Side Panel (Chat & Analysis)
@@ -158,6 +164,10 @@ const pianoRoll = new PianoRollController({
     dom.iconPlay.classList.toggle("hidden", isPlaying);
     dom.iconPause.classList.toggle("hidden", !isPlaying);
     dom.labelRollPlay.textContent = isPlaying ? "Pause" : "Play";
+    if (dom.btnPlayPracticeRange) {
+      const playingRange = isPlaying && pianoRoll._rangeEndBeat !== null;
+      dom.btnPlayPracticeRange.textContent = playingRange ? "■ Dừng mẫu" : "▶ Mẫu đoạn này";
+    }
   },
   onDemoStateChange: ({ presetKey, status }) => {
     updateSoundDemoButtons(presetKey, status);
@@ -323,6 +333,8 @@ async function clearActiveScore({ deleteBackend = true } = {}) {
   dom.uploadView.classList.remove("hidden");
 
   // Reset Practice UI
+  cleanupRecordedAudioPlayer({ revokeUrl: true });
+  state.lastPracticeRange = null;
   dom.practiceResult.classList.add("hidden");
   dom.practiceError.classList.add("hidden");
   dom.practiceFileInput.value = "";
@@ -857,7 +869,10 @@ function renderAnalysisPanel(analysis) {
 /* --------------------------------------------------------------------------
    Piano Roll Transport Bindings
    -------------------------------------------------------------------------- */
-dom.btnRollPlay.addEventListener("click", () => pianoRoll.togglePlay());
+dom.btnRollPlay.addEventListener("click", () => {
+  cleanupRecordedAudioPlayer({ revokeUrl: false });
+  pianoRoll.togglePlay();
+});
 dom.btnRollReset.addEventListener("click", () => pianoRoll.reset());
 
 dom.rollScrubber.addEventListener("input", (e) => {
@@ -1034,8 +1049,35 @@ function showPracticeError(msg) {
   dom.practiceError.classList.remove("hidden");
 }
 
+function cleanupRecordedAudioPlayer({ revokeUrl = false } = {}) {
+  if (state.recordedAudioPlayer) {
+    try {
+      state.recordedAudioPlayer.pause();
+      state.recordedAudioPlayer.currentTime = 0;
+    } catch (_) {}
+    state.recordedAudioPlayer = null;
+  }
+  if (dom.btnPlayRecordedAudio) {
+    dom.btnPlayRecordedAudio.textContent = "🔊 Nghe bản thu";
+  }
+  if (revokeUrl && state.recordedAudioUrl) {
+    try {
+      URL.revokeObjectURL(state.recordedAudioUrl);
+    } catch (_) {}
+    state.recordedAudioUrl = null;
+    dom.btnPlayRecordedAudio?.classList.add("hidden");
+  }
+}
+
 async function submitPracticeAudio(file) {
   if (!state.session) return;
+
+  cleanupRecordedAudioPlayer({ revokeUrl: true });
+  try {
+    state.recordedAudioUrl = URL.createObjectURL(file);
+  } catch (_) {
+    state.recordedAudioUrl = null;
+  }
 
   dom.practiceError.classList.add("hidden");
   dom.practiceLoading.classList.remove("hidden");
@@ -1067,81 +1109,156 @@ async function submitPracticeAudio(file) {
   }
 }
 
-function renderNoteChips(container, items, emptyText = "—") {
-  container.innerHTML = "";
-  if (!items || !items.length) {
-    const span = document.createElement("span");
-    span.className = "muted-note";
-    span.textContent = emptyText;
-    container.appendChild(span);
-    return;
-  }
+function formatMeasurePillLabel(ms) {
+  const m = ms.measure;
+  if (ms.missing === 0 && ms.extra === 0) return `Ô ${m} ✓`;
+  const parts = [];
+  if (ms.missing > 0) parts.push(`thiếu ${ms.missing}`);
+  if (ms.extra > 0) parts.push(`nhầm ${ms.extra}`);
+  return `Ô ${m} · ${parts.join(", ")}`;
+}
 
-  if (items.length > 16) {
-    const counts = new Map();
-    for (const item of items) {
-      const key = `${item.midi}::${item.note}`;
-      if (!counts.has(key)) counts.set(key, { note: item.note, midi: item.midi, count: 0 });
-      counts.get(key).count += 1;
-    }
-    for (const entry of counts.values()) {
-      const chip = document.createElement("span");
-      chip.className = "note-chip";
-      chip.textContent = entry.count > 1 ? `${entry.note} ×${entry.count}` : entry.note;
-      chip.title = `MIDI ${entry.midi} (${entry.count} lần)`;
-      container.appendChild(chip);
-    }
-    return;
+function selectMeasurePillInStrip(measureNum) {
+  if (!dom.resMeasureStrip) return;
+  dom.resMeasureStrip.querySelectorAll(".measure-pill").forEach((btn) => {
+    btn.classList.toggle("selected", Number(btn.dataset.measure) === Number(measureNum));
+  });
+  if (state.lastPracticeRange) {
+    state.lastPracticeRange.selectedMeasure = Number(measureNum);
   }
-
-  for (const item of items) {
-    const chip = document.createElement("span");
-    chip.className = "note-chip";
-    chip.textContent = item.note;
-    chip.title = `MIDI ${item.midi}`;
-    container.appendChild(chip);
+  if (dom.btnFocusSelectedMeasure) {
+    dom.btnFocusSelectedMeasure.textContent = `Tập riêng Ô nhịp ${measureNum}`;
+    dom.btnFocusSelectedMeasure.classList.remove("hidden");
   }
+  if (pianoRoll.practiceOverlay && !pianoRoll.practiceOverlay.visible) {
+    pianoRoll.setPracticeOverlayVisible(true);
+    if (dom.btnToggleOverlay) dom.btnToggleOverlay.textContent = "Ẩn màu lỗi";
+  }
+  pianoRoll.seekToMeasure(measureNum);
 }
 
 function renderPracticeResult(result) {
   const mStart = Number(result.measure_start ?? result.target_measure ?? 1);
   const mEnd = Number(result.measure_end ?? mStart);
+  const startBeat = Number(result.measure_start_beat ?? 0);
+  const endBeat = Math.max(Number(result.region_end_beat ?? startBeat + 4), startBeat + 1);
   state.lastPracticeMeasure = mStart;
+  state.lastPracticeRange = { startBeat, endBeat, selectedMeasure: mStart };
 
   dom.resMeasureNum.textContent = mEnd > mStart ? `Ô nhịp ${mStart}–${mEnd}` : `Ô nhịp ${mStart}`;
   const pct = Math.round((Number(result.sequence_accuracy ?? result.alignment_similarity ?? 0)) * 100);
   const handName = HAND_LABELS[result.target_hand] || "Cả 2 tay";
-  const prefix = result.auto_detected ? "Tự dò DTW" : "Ô nhịp cố định";
+  const prefix = result.auto_detected ? "Tự dò" : "Cố định";
+
+  if (dom.resScoreBadge) {
+    dom.resScoreBadge.textContent = `Đạt ${pct}%`;
+    dom.resScoreBadge.classList.remove("grade-good", "grade-warn", "grade-bad");
+    dom.resScoreBadge.classList.add(pct >= 85 ? "grade-good" : pct >= 55 ? "grade-warn" : "grade-bad");
+  }
+
   if (result.matched === false) {
-    dom.resModeTag.textContent = `(! Độ khớp thấp ${pct}% · ${handName} · thử tắt pedal hoặc chọn ô nhịp · tách được ${result.detected_count} nốt)`;
+    dom.resModeTag.textContent = `(! Độ khớp thấp · ${handName} · thử đánh không pedal hoặc chọn đúng ô nhịp)`;
   } else {
-    dom.resModeTag.textContent = `(${prefix} · khớp ${pct}% · ${handName} · tách được ${result.detected_count} nốt)`;
+    dom.resModeTag.textContent = `(${prefix} · ${handName})`;
   }
 
   dom.resCorrectCount.textContent = String(result.correct?.length ?? 0);
   dom.resMissingCount.textContent = String(result.missing?.length ?? 0);
   dom.resExtraCount.textContent = String(result.extra?.length ?? 0);
 
-  renderNoteChips(dom.resCorrectNotes, result.correct, "Không có");
-  renderNoteChips(dom.resMissingNotes, result.missing, "Không thiếu");
-  renderNoteChips(dom.resExtraNotes, result.extra, "Không dư");
+  if (dom.btnPlayRecordedAudio) {
+    dom.btnPlayRecordedAudio.classList.toggle("hidden", !state.recordedAudioUrl);
+    dom.btnPlayRecordedAudio.textContent = "🔊 Nghe bản thu";
+  }
+  if (dom.btnToggleOverlay) {
+    dom.btnToggleOverlay.textContent = "Ẩn màu lỗi";
+  }
+
+  if (dom.resMeasureStrip) {
+    dom.resMeasureStrip.innerHTML = "";
+    const summaries = Array.isArray(result.measure_summaries) && result.measure_summaries.length
+      ? result.measure_summaries
+      : [{ measure: mStart, correct: result.correct?.length ?? 0, missing: result.missing?.length ?? 0, extra: result.extra?.length ?? 0, status: pct >= 85 ? "good" : pct >= 55 ? "warn" : "bad" }];
+
+    let firstProblemMeasure = null;
+    for (const ms of summaries) {
+      if (firstProblemMeasure === null && ms.status !== "good") {
+        firstProblemMeasure = ms.measure;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `measure-pill tabular m-${ms.status || "good"}`;
+      btn.dataset.measure = String(ms.measure);
+      btn.textContent = formatMeasurePillLabel(ms);
+      btn.title = `Ô nhịp ${ms.measure}: Đúng ${ms.correct}, Thiếu ${ms.missing}, Nhầm ${ms.extra} — bấm để xem trên Piano Roll`;
+      btn.addEventListener("click", () => selectMeasurePillInStrip(ms.measure));
+      dom.resMeasureStrip.appendChild(btn);
+    }
+
+    const focusM = firstProblemMeasure ?? mStart;
+    pianoRoll.setPracticeOverlay(result);
+    selectMeasurePillInStrip(focusM);
+  } else {
+    pianoRoll.setPracticeOverlay(result);
+    pianoRoll.seekToMeasure(mStart);
+  }
 
   dom.practiceResult.classList.remove("hidden");
-
-  // Seek Piano Roll to detected measure & highlight keys on keyboard
-  pianoRoll.seekToMeasure(mStart);
-  pianoRoll.setPracticeHighlight({
-    correct: result.correct || [],
-    missing: result.missing || [],
-    extra: result.extra || [],
-  });
 }
 
 dom.btnJumpDetected.addEventListener("click", () => {
-  pianoRoll.seekToMeasure(state.lastPracticeMeasure);
+  selectMeasurePillInStrip(state.lastPracticeMeasure);
+});
+
+dom.btnPlayPracticeRange?.addEventListener("click", async () => {
+  cleanupRecordedAudioPlayer({ revokeUrl: false });
+  if (pianoRoll.playing && pianoRoll._rangeEndBeat !== null) {
+    pianoRoll.stop();
+    return;
+  }
+  if (dom.btnToggleOverlay) dom.btnToggleOverlay.textContent = "Ẩn màu lỗi";
+  const r = state.lastPracticeRange;
+  if (r) {
+    await pianoRoll.playRange(r.startBeat, r.endBeat);
+  }
+});
+
+dom.btnPlayRecordedAudio?.addEventListener("click", () => {
+  if (!state.recordedAudioUrl) return;
+  if (state.recordedAudioPlayer && !state.recordedAudioPlayer.paused) {
+    cleanupRecordedAudioPlayer({ revokeUrl: false });
+    return;
+  }
+  if (pianoRoll.playing) pianoRoll.stop();
+  pianoRoll.stopDemo();
+  cleanupRecordedAudioPlayer({ revokeUrl: false });
+
+  const audio = new Audio(state.recordedAudioUrl);
+  state.recordedAudioPlayer = audio;
+  dom.btnPlayRecordedAudio.textContent = "■ Dừng thu âm";
+  audio.onended = () => cleanupRecordedAudioPlayer({ revokeUrl: false });
+  audio.onerror = () => cleanupRecordedAudioPlayer({ revokeUrl: false });
+  audio.play().catch(() => cleanupRecordedAudioPlayer({ revokeUrl: false }));
+});
+
+dom.btnToggleOverlay?.addEventListener("click", () => {
+  if (!pianoRoll.practiceOverlay) return;
+  const next = !pianoRoll.practiceOverlay.visible;
+  pianoRoll.setPracticeOverlayVisible(next);
+  dom.btnToggleOverlay.textContent = next ? "Ẩn màu lỗi" : "Hiện màu lỗi";
+});
+
+dom.btnFocusSelectedMeasure?.addEventListener("click", () => {
+  const m = state.lastPracticeRange?.selectedMeasure ?? state.lastPracticeMeasure;
+  if (dom.measureSelect && m) {
+    dom.measureSelect.value = String(m);
+  }
+  pianoRoll.seekToMeasure(m);
 });
 
 dom.btnClosePracticeRes.addEventListener("click", () => {
+  cleanupRecordedAudioPlayer({ revokeUrl: true });
+  state.lastPracticeRange = null;
   dom.practiceResult.classList.add("hidden");
   pianoRoll.clearPracticeHighlight();
 });

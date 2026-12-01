@@ -486,19 +486,50 @@ def _evaluate_practice_sync(
         matched = bool(region["matched"])
 
     region_notes = [n for n in hand_notes if measure_start <= int(n["measure"]) <= measure_end]
+    prev_m_all = [n for n in hand_notes if int(n["measure"]) == measure_start - 1]
+    next_m_all = [n for n in hand_notes if int(n["measure"]) == measure_end + 1]
+
+    leading_notes: list[dict] = []
+    if prev_m_all:
+        prev_end_beat = max(
+            float(n["start_beat"]) + float(n.get("duration_beats", 0.25)) for n in prev_m_all
+        )
+        leading_notes = [n for n in prev_m_all if float(n["start_beat"]) >= prev_end_beat - 1.5]
+
+    trailing_notes: list[dict] = []
+    if next_m_all:
+        next_start_beat = min(float(n["start_beat"]) for n in next_m_all)
+        trailing_notes = [n for n in next_m_all if float(n["start_beat"]) <= next_start_beat + 2.0]
+
     midi_spelling: dict[int, str] = {}
-    for n in region_notes:
+    for n in region_notes + leading_notes + trailing_notes:
         m_val = int(n["midi"])
         if m_val not in midi_spelling:
             midi_spelling[m_val] = format_music21_note_display(n.get("note", ""), m_val)
 
-    grade_res = follower.grade_region(detected, region_notes, midi_spelling=midi_spelling)
+    grade_res = follower.grade_region(
+        detected,
+        region_notes,
+        midi_spelling=midi_spelling,
+        leading_notes=leading_notes,
+        trailing_notes=trailing_notes,
+    )
     seq_acc = float(grade_res["sequence_accuracy"])
     if not auto_detected:
         alignment_similarity = seq_acc
         matched = bool(detected and seq_acc >= 0.35)
 
-    measure_start_beat = min((float(n["start_beat"]) for n in region_notes), default=0.0)
+    matched_fb = [f for f in grade_res["note_feedback"] if f.get("status") == "correct"]
+    measure_start_beat = min(
+        [float(n["start_beat"]) for n in region_notes]
+        + [float(f["start_beat"]) for f in matched_fb],
+        default=0.0,
+    )
+    region_end_beat = max(
+        [float(n["start_beat"]) + float(n.get("duration_beats", 0.25)) for n in region_notes]
+        + [float(f["start_beat"]) + float(f.get("duration_beats", 0.25)) for f in matched_fb],
+        default=measure_start_beat + 4.0,
+    )
 
     return {
         "target_measure": measure_start,
@@ -509,11 +540,15 @@ def _evaluate_practice_sync(
         "matched": matched,
         "alignment_similarity": alignment_similarity,
         "sequence_accuracy": seq_acc,
-        "measure_start_beat": measure_start_beat,
+        "measure_start_beat": round(measure_start_beat, 4),
+        "region_end_beat": round(region_end_beat, 4),
         "detected_count": len(detected),
         "correct": grade_res["correct_events"],
         "missing": grade_res["missing_events"],
         "extra": grade_res["extra_events"],
+        "note_feedback": grade_res["note_feedback"],
+        "ghost_notes": grade_res["ghost_notes"],
+        "measure_summaries": grade_res["measure_summaries"],
         "events": [
             {
                 "midi": int(d["midi"]),

@@ -373,9 +373,9 @@ class TestPianoAIBackend(unittest.TestCase):
         self.assertIn(".volume-slider", css)
         self.assertNotIn('class="hand-legend"', html)
         self.assertIn('id="roll-volume"', html)
-        self.assertIn("./piano_roll.js?v=20261130b", app_js)
-        self.assertIn("/static/js/app.js?v=20261130b", html)
-        self.assertIn("/static/styles.css?v=20261130b", html)
+        self.assertIn("./piano_roll.js?v=20261201b", app_js)
+        self.assertIn("/static/js/app.js?v=20261201b", html)
+        self.assertIn("/static/styles.css?v=20261201a", html)
 
         node_bin = shutil.which("node")
         if not node_bin:
@@ -449,6 +449,7 @@ ctrl.loadScore({{
     {{ midi: 73, note: "C#5", part_index: 0, measure: 1, start_beat: 0, duration_beats: 2 }},
     {{ midi: 60, note: "C4", part_index: 0, measure: 1, start_beat: 0, duration_beats: 2 }},
     {{ midi: 60, note: "C4", part_index: 1, measure: 1, start_beat: 0, duration_beats: 2 }},
+    {{ midi: 55, note: "G3", part_index: 1, measure: 2, start_beat: 2, duration_beats: 1 }},
   ],
 }});
 ctrl.currentBeat = 0.5;
@@ -474,6 +475,33 @@ assertEq(rollRectFills[0].fillStyle, "#c4b5fd", "Active LH falling bar stays pur
 assertEq(rollRectFills[2].fillStyle, "#93c5fd", "Active RH falling bar stays blue");
 assertEq(ctrl.setVolume(0), 0, "Mute volume sets 0");
 assertEq(ctrl.setVolume(65), 65, "Volume slider updates volume");
+
+// Verify practice overlay colors bars green/amber/red and hiding restores normal RH/LH colors
+rollRectFills.length = 0;
+ctrl.setPracticeOverlay({{
+  measure_start: 1,
+  measure_end: 1,
+  measure_start_beat: 0,
+  region_end_beat: 4,
+  target_hand: "both",
+  note_feedback: [
+    {{ midi: 48, measure: 1, part_index: 1, start_beat: 0, duration_beats: 2, status: "correct" }},
+    {{ midi: 49, measure: 1, part_index: 1, start_beat: 0, duration_beats: 2, status: "missing" }},
+    {{ midi: 72, measure: 1, part_index: 0, start_beat: 0, duration_beats: 2, status: "correct" }},
+    {{ midi: 55, measure: 2, part_index: 1, start_beat: 2, duration_beats: 1, status: "correct" }},
+  ],
+  ghost_notes: [{{ midi: 74, note: "D5", start_beat: 0.4, duration_beats: 0.3, measure: 1 }}],
+}});
+const overlayColors = rollRectFills.map((r) => r.fillStyle);
+if (!overlayColors.includes("#86efac")) throw new Error("Expected active green correct bar");
+if (!overlayColors.includes("#22c55e")) throw new Error("Expected green boundary carry-over bar in Measure 2");
+if (!overlayColors.some((c) => c.includes("251, 191, 36"))) throw new Error("Expected amber missing bar");
+if (!overlayColors.includes("#fb7185")) throw new Error("Expected rose-red ghost extra bar");
+
+rollRectFills.length = 0;
+ctrl.setPracticeOverlayVisible(false);
+assertEq(rollRectFills[0].fillStyle, "#c4b5fd", "Hiding overlay restores LH purple immediately");
+assertEq(rollRectFills[2].fillStyle, "#93c5fd", "Hiding overlay restores RH blue immediately");
 """
         proc = subprocess.run(
             [node_bin, "--input-type=module", "-e", js_probe],

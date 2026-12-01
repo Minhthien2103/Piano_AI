@@ -139,9 +139,10 @@ class TestPhase3AudioPractice(unittest.TestCase):
 
         class _FakeTracker:
             def detect_from_file(self, _path):
-                # Player practiced RH only (E4, G4)
+                # Player practiced RH (E4, G4) + hit 1 extra wrong key F4 (65)
                 return [
                     {"midi": 64, "note": "E4", "confidence": 0.88, "start_time": 0.0, "end_time": 0.4},
+                    {"midi": 65, "note": "F4", "confidence": 0.82, "start_time": 0.25, "end_time": 0.45},
                     {"midi": 67, "note": "G4", "confidence": 0.87, "start_time": 0.5, "end_time": 0.9},
                 ]
 
@@ -153,7 +154,11 @@ class TestPhase3AudioPractice(unittest.TestCase):
         self.assertEqual(res_rh["target_hand"], "rh")
         self.assertEqual(len(res_rh["correct"]), 2)
         self.assertEqual(res_rh["missing"], [])
+        self.assertEqual([x["midi"] for x in res_rh["ghost_notes"]], [65])
+        self.assertEqual(len(res_rh["note_feedback"]), 2)
+        self.assertEqual(res_rh["measure_summaries"][0]["extra"], 1)
         self.assertEqual([x["midi"] for x in res_both["missing"]], [48])
+        self.assertGreater(res_both["region_end_beat"], res_both["measure_start_beat"])
 
         with open(os.path.join("src", "ui", "index.html"), encoding="utf-8") as fh:
             html = fh.read()
@@ -161,6 +166,10 @@ class TestPhase3AudioPractice(unittest.TestCase):
             js = fh.read()
         self.assertIn('id="practice-hand-dropdown"', html)
         self.assertIn('id="practice-hand-menu"', html)
+        self.assertIn('id="res-measure-strip"', html)
+        self.assertIn('id="btn-play-practice-range"', html)
+        self.assertIn('id="btn-toggle-overlay"', html)
+        self.assertNotIn('id="res-correct-notes"', html)
         self.assertIn("không nên đạp pedal", html.lower())
         self.assertIn('formData.append("target_hand"', js)
 
@@ -205,6 +214,63 @@ class TestPhase3AudioPractice(unittest.TestCase):
         self.assertIs(m1, m2)
         self.assertEqual(loaded_paths, ["fake_model.onnx"])
         self.assertNotIn("TF_USE_LEGACY_KERAS", os.environ)
+
+    def test_boundary_carryover_downbeat_and_pickup_not_flagged_wrong(self):
+        follower = ScoreFollower()
+        # Measure 1: 5 RH notes (Haru Haru opening pickup/melody), Measure 2 starts on LH C3 + RH B4
+        m1_notes = [
+            {"midi": 71, "note": "B4", "start_beat": 1.5, "duration_beats": 0.5, "measure": 1, "part_index": 0},
+            {"midi": 74, "note": "D5", "start_beat": 2.0, "duration_beats": 0.5, "measure": 1, "part_index": 0},
+            {"midi": 76, "note": "E5", "start_beat": 2.5, "duration_beats": 0.5, "measure": 1, "part_index": 0},
+            {"midi": 78, "note": "F#5", "start_beat": 3.0, "duration_beats": 0.5, "measure": 1, "part_index": 0},
+            {"midi": 74, "note": "D5", "start_beat": 3.5, "duration_beats": 0.5, "measure": 1, "part_index": 0},
+        ]
+        m2_notes = [
+            {"midi": 48, "note": "C3", "start_beat": 4.0, "duration_beats": 1.0, "measure": 2, "part_index": 1},
+            {"midi": 71, "note": "B4", "start_beat": 4.0, "duration_beats": 1.0, "measure": 2, "part_index": 0},
+            {"midi": 55, "note": "G3", "start_beat": 5.0, "duration_beats": 1.0, "measure": 2, "part_index": 1},
+        ]
+
+        # 1) Player plays M1 + resolves onto opening LH C3 of M2 (exact Haru_Haru_m1 scenario)
+        played_with_c3 = [
+            {"midi": 71, "start_time": 0.50, "end_time": 0.78, "confidence": 0.85},
+            {"midi": 74, "start_time": 0.85, "end_time": 1.12, "confidence": 0.85},
+            {"midi": 76, "start_time": 1.20, "end_time": 1.48, "confidence": 0.85},
+            {"midi": 78, "start_time": 1.55, "end_time": 1.82, "confidence": 0.85},
+            {"midi": 74, "start_time": 1.90, "end_time": 2.18, "confidence": 0.85},
+            {"midi": 48, "start_time": 2.30, "end_time": 2.95, "confidence": 0.82},
+        ]
+        res_ok = follower.grade_region(played_with_c3, m1_notes, trailing_notes=m2_notes)
+        self.assertEqual(res_ok["missing_events"], [])
+        self.assertEqual(res_ok["extra_events"], [])
+        self.assertEqual(res_ok["ghost_notes"], [])
+        self.assertEqual(res_ok["sequence_accuracy"], 1.0)
+        self.assertEqual([m["measure"] for m in res_ok["measure_summaries"]], [1])
+        self.assertEqual(res_ok["measure_summaries"][0]["status"], "good")
+        c3_fb = [f for f in res_ok["note_feedback"] if f["midi"] == 48 and f["measure"] == 2]
+        self.assertEqual(len(c3_fb), 1)
+        self.assertEqual(c3_fb[0]["status"], "correct")
+
+        # 2) Player plays M1 + WRONG note C#3 (midi 49) at M2 downbeat -> MUST still be flagged extra!
+        played_wrong = played_with_c3[:-1] + [
+            {"midi": 49, "start_time": 2.30, "end_time": 2.95, "confidence": 0.82}
+        ]
+        res_bad = follower.grade_region(played_wrong, m1_notes, trailing_notes=m2_notes)
+        self.assertEqual([e["midi"] for e in res_bad["extra_events"]], [49])
+        self.assertEqual(len(res_bad["ghost_notes"]), 1)
+
+        # 3) Leading pickup: player plays last D5 of M1 before playing M2
+        played_m2_with_pickup = [
+            {"midi": 74, "start_time": 0.40, "end_time": 0.68, "confidence": 0.85},
+            {"midi": 48, "start_time": 0.80, "end_time": 1.40, "confidence": 0.85},
+            {"midi": 71, "start_time": 0.82, "end_time": 1.40, "confidence": 0.85},
+            {"midi": 55, "start_time": 1.50, "end_time": 2.10, "confidence": 0.85},
+        ]
+        res_pickup = follower.grade_region(played_m2_with_pickup, m2_notes, leading_notes=m1_notes[-2:])
+        self.assertEqual(res_pickup["missing_events"], [])
+        self.assertEqual(res_pickup["extra_events"], [])
+        self.assertEqual(res_pickup["sequence_accuracy"], 1.0)
+        self.assertEqual([m["measure"] for m in res_pickup["measure_summaries"]], [2])
 
 
 if __name__ == "__main__":

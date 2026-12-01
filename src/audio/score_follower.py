@@ -379,17 +379,22 @@ class ScoreFollower:
         detected_notes: list[dict[str, Any]],
         target_score_notes: list[dict[str, Any]],
         midi_spelling: dict[int, str] | None = None,
+        leading_notes: list[dict[str, Any]] | None = None,
+        trailing_notes: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """
         Align detected audio notes against target score notes in temporal order using DTW,
         allowing minor <=60ms ordering tolerance inside simultaneous chords or fast runs
-        without collapsing note multiplicity.
+        without collapsing note multiplicity. Optional leading_notes / trailing_notes absorb
+        pickup notes just before measure_start and resolved downbeat/carry-over notes just
+        after measure_end without penalizing unplayed notes in adjacent measures.
         """
         spelling = dict(midi_spelling or {})
-        for n in target_score_notes:
-            m = int(n["midi"])
-            if m not in spelling and n.get("note"):
-                spelling[m] = str(n["note"])
+        for group in (target_score_notes, leading_notes or [], trailing_notes or []):
+            for n in group:
+                m = int(n["midi"])
+                if m not in spelling and n.get("note"):
+                    spelling[m] = str(n["note"])
 
         audio_clusters = group_audio_notes_into_clusters(detected_notes, onset_tol_sec=self.onset_tol_sec)
         score_clusters = group_score_notes_into_clusters(target_score_notes, beat_tol=self.beat_tol)
@@ -397,21 +402,106 @@ class ScoreFollower:
         def _fmt(midi_val: int) -> dict[str, Any]:
             return {"midi": midi_val, "note": spelling.get(midi_val, _midi_to_ascii(midi_val))}
 
+        measure_bounds: dict[int, tuple[float, float]] = {}
+        for n in target_score_notes:
+            m_num = int(n.get("measure", 1))
+            sb = float(n.get("start_beat", 0.0))
+            eb = sb + max(float(n.get("duration_beats", 0.25)), 0.1)
+            if m_num not in measure_bounds:
+                measure_bounds[m_num] = (sb, eb)
+            else:
+                prev_s, prev_e = measure_bounds[m_num]
+                measure_bounds[m_num] = (min(prev_s, sb), max(prev_e, eb))
+        sorted_m_bounds = sorted(measure_bounds.items(), key=lambda x: x[1][0])
+
+        def _measure_at_beat(beat_val: float) -> int:
+            if not sorted_m_bounds:
+                return 1
+            chosen = sorted_m_bounds[0][0]
+            for m_num, (sb, _) in sorted_m_bounds:
+                if beat_val + 0.02 >= sb:
+                    chosen = m_num
+                else:
+                    break
+            return chosen
+
+        def _build_measure_summaries(
+            feedback: list[dict[str, Any]],
+            ghosts: list[dict[str, Any]],
+        ) -> list[dict[str, Any]]:
+            summaries: list[dict[str, Any]] = []
+            for m_num, (sb, eb) in sorted(measure_bounds.items()):
+                m_fb = [f for f in feedback if f["measure"] == m_num]
+                c_cnt = sum(1 for f in m_fb if f["status"] == "correct")
+                ms_cnt = sum(1 for f in m_fb if f["status"] == "missing")
+                ex_cnt = sum(1 for g in ghosts if g["measure"] == m_num)
+                denom_m = 2 * c_cnt + ms_cnt + ex_cnt
+                acc_m = round((2.0 * c_cnt) / denom_m, 3) if denom_m > 0 else 1.0
+                if ms_cnt == 0 and ex_cnt == 0:
+                    st = "good"
+                elif acc_m >= 0.85 and ex_cnt <= 1:
+                    st = "good"
+                elif acc_m >= 0.55:
+                    st = "warn"
+                else:
+                    st = "bad"
+                summaries.append(
+                    {
+                        "measure": m_num,
+                        "start_beat": round(sb, 4),
+                        "end_beat": round(eb, 4),
+                        "correct": c_cnt,
+                        "missing": ms_cnt,
+                        "extra": ex_cnt,
+                        "accuracy": acc_m,
+                        "status": st,
+                    }
+                )
+            return summaries
+
         if not score_clusters:
             extras = [ev for ac in audio_clusters for ev in ac["events"]]
+            ghosts = [
+                {
+                    "midi": int(e["midi"]),
+                    "note": _fmt(int(e["midi"]))["note"],
+                    "start_beat": round(idx * 0.5, 4),
+                    "duration_beats": 0.28,
+                    "measure": 1,
+                }
+                for idx, e in enumerate(extras)
+            ]
             return {
                 "correct_events": [],
                 "missing_events": [],
                 "extra_events": [_fmt(int(e["midi"])) for e in extras],
+                "note_feedback": [],
+                "ghost_notes": ghosts,
+                "measure_summaries": [],
                 "sequence_accuracy": 0.0,
             }
 
         if not audio_clusters:
             missing = [ev for sc in score_clusters for ev in sc["events"]]
+            fb = [
+                {
+                    "midi": int(e["midi"]),
+                    "note": _fmt(int(e["midi"]))["note"],
+                    "start_beat": round(float(e.get("start_beat", 0.0)), 4),
+                    "duration_beats": round(float(e.get("duration_beats", 0.25)), 4),
+                    "measure": int(e.get("measure", 1)),
+                    "part_index": int(e.get("part_index", 0)),
+                    "status": "missing",
+                }
+                for e in missing
+            ]
             return {
                 "correct_events": [],
                 "missing_events": [_fmt(int(e["midi"])) for e in missing],
                 "extra_events": [],
+                "note_feedback": fb,
+                "ghost_notes": [],
+                "measure_summaries": _build_measure_summaries(fb, []),
                 "sequence_accuracy": 0.0,
             }
 
@@ -419,13 +509,18 @@ class ScoreFollower:
         _, wp = _iterative_dtw(cost_matrix)
 
         aligned_by_score: dict[int, list[int]] = {j: [] for j in range(len(score_clusters))}
+        aligned_by_audio: dict[int, list[int]] = {i: [] for i in range(len(audio_clusters))}
         for a_idx, s_idx in wp:
             if a_idx not in aligned_by_score[s_idx]:
                 aligned_by_score[s_idx].append(a_idx)
+            if s_idx not in aligned_by_audio[a_idx]:
+                aligned_by_audio[a_idx].append(s_idx)
 
         consumed_audio_ids: set[int] = set()
+        matched_audio_indices: list[int] = []
         correct_events: list[dict[str, Any]] = []
         missing_events: list[dict[str, Any]] = []
+        note_feedback: list[dict[str, Any]] = []
 
         for s_idx, sc in enumerate(score_clusters):
             base_indices = sorted(aligned_by_score[s_idx])
@@ -444,26 +539,172 @@ class ScoreFollower:
             for expected_ev in sc["events"]:
                 exp_midi = int(expected_ev["midi"])
                 matched_id: int | None = None
+                matched_a_idx: int | None = None
                 for a_idx in cand_indices:
                     for aud_ev in audio_clusters[a_idx]["events"]:
                         eid = int(aud_ev["_event_id"])
                         if eid not in consumed_audio_ids and int(aud_ev["midi"]) == exp_midi:
                             matched_id = eid
+                            matched_a_idx = a_idx
                             break
                     if matched_id is not None:
                         break
 
-                if matched_id is not None:
-                    consumed_audio_ids.add(matched_id)
+                is_ok = matched_id is not None
+                if is_ok:
+                    consumed_audio_ids.add(matched_id)  # type: ignore[arg-type]
+                    matched_audio_indices.append(matched_a_idx)  # type: ignore[arg-type]
                     correct_events.append(_fmt(exp_midi))
                 else:
                     missing_events.append(_fmt(exp_midi))
 
+                note_feedback.append(
+                    {
+                        "midi": exp_midi,
+                        "note": _fmt(exp_midi)["note"],
+                        "start_beat": round(float(expected_ev.get("start_beat", sc["beat"])), 4),
+                        "duration_beats": round(float(expected_ev.get("duration_beats", 0.25)), 4),
+                        "measure": int(expected_ev.get("measure", 1)),
+                        "part_index": int(expected_ev.get("part_index", 0)),
+                        "status": "correct" if is_ok else "missing",
+                    }
+                )
+
+        # Absorb legitimate boundary pickup (measure_start - 1) and carry-over downbeat (measure_end + 1)
+        if matched_audio_indices:
+            first_matched_a = min(matched_audio_indices)
+            last_matched_a = max(matched_audio_indices)
+
+            if trailing_notes:
+                trailing_clusters = group_score_notes_into_clusters(trailing_notes, beat_tol=self.beat_tol)
+                prev_beat = score_clusters[-1]["beat"]
+                prev_time = audio_clusters[last_matched_a]["time"]
+                for tc in trailing_clusters:
+                    min_time = prev_time + (0.02 if (tc["beat"] - prev_beat) > 0.25 else -self.fast_run_tol_sec)
+                    tc_matched_times: list[float] = []
+                    for expected_ev in tc["events"]:
+                        exp_midi = int(expected_ev["midi"])
+                        matched_id = None
+                        matched_time = 0.0
+                        for a_idx in range(last_matched_a, len(audio_clusters)):
+                            ac = audio_clusters[a_idx]
+                            if ac["time"] < min_time:
+                                continue
+                            for aud_ev in ac["events"]:
+                                eid = int(aud_ev["_event_id"])
+                                if eid not in consumed_audio_ids and int(aud_ev["midi"]) == exp_midi:
+                                    matched_id = eid
+                                    matched_time = ac["time"]
+                                    break
+                            if matched_id is not None:
+                                break
+                        if matched_id is not None:
+                            consumed_audio_ids.add(matched_id)
+                            tc_matched_times.append(matched_time)
+                            correct_events.append(_fmt(exp_midi))
+                            note_feedback.append(
+                                {
+                                    "midi": exp_midi,
+                                    "note": _fmt(exp_midi)["note"],
+                                    "start_beat": round(float(expected_ev.get("start_beat", tc["beat"])), 4),
+                                    "duration_beats": round(float(expected_ev.get("duration_beats", 0.25)), 4),
+                                    "measure": int(expected_ev.get("measure", 1)),
+                                    "part_index": int(expected_ev.get("part_index", 0)),
+                                    "status": "correct",
+                                }
+                            )
+                    if not tc_matched_times:
+                        break
+                    prev_beat = tc["beat"]
+                    prev_time = min(tc_matched_times)
+
+            if leading_notes:
+                leading_clusters = group_score_notes_into_clusters(leading_notes, beat_tol=self.beat_tol)
+                next_beat = score_clusters[0]["beat"]
+                next_time = audio_clusters[first_matched_a]["time"]
+                for lc in reversed(leading_clusters):
+                    max_time = next_time - (0.02 if (next_beat - lc["beat"]) > 0.25 else -self.fast_run_tol_sec)
+                    lc_matched_times: list[float] = []
+                    for expected_ev in lc["events"]:
+                        exp_midi = int(expected_ev["midi"])
+                        matched_id = None
+                        matched_time = 0.0
+                        for a_idx in range(first_matched_a, -1, -1):
+                            ac = audio_clusters[a_idx]
+                            if ac["time"] > max_time:
+                                continue
+                            for aud_ev in ac["events"]:
+                                eid = int(aud_ev["_event_id"])
+                                if eid not in consumed_audio_ids and int(aud_ev["midi"]) == exp_midi:
+                                    matched_id = eid
+                                    matched_time = ac["time"]
+                                    break
+                            if matched_id is not None:
+                                break
+                        if matched_id is not None:
+                            consumed_audio_ids.add(matched_id)
+                            lc_matched_times.append(matched_time)
+                            correct_events.append(_fmt(exp_midi))
+                            note_feedback.append(
+                                {
+                                    "midi": exp_midi,
+                                    "note": _fmt(exp_midi)["note"],
+                                    "start_beat": round(float(expected_ev.get("start_beat", lc["beat"])), 4),
+                                    "duration_beats": round(float(expected_ev.get("duration_beats", 0.25)), 4),
+                                    "measure": int(expected_ev.get("measure", 1)),
+                                    "part_index": int(expected_ev.get("part_index", 0)),
+                                    "status": "correct",
+                                }
+                            )
+                    if not lc_matched_times:
+                        break
+                    next_beat = lc["beat"]
+                    next_time = max(lc_matched_times)
+
+            note_feedback.sort(key=lambda x: (x["start_beat"], x["part_index"], x["midi"]))
+
+        # Map each audio cluster to its estimated score beat along the warp path
+        raw_audio_beats: list[float] = []
+        for a_idx in range(len(audio_clusters)):
+            s_list = aligned_by_audio.get(a_idx) or [0]
+            avg_beat = sum(score_clusters[s]["beat"] for s in s_list) / len(s_list)
+            raw_audio_beats.append(avg_beat)
+
+        # Spread consecutive audio clusters that mapped onto the exact same score beat
+        est_audio_beats = list(raw_audio_beats)
+        i_run = 0
+        while i_run < len(est_audio_beats):
+            j_run = i_run + 1
+            while j_run < len(est_audio_beats) and abs(est_audio_beats[j_run] - est_audio_beats[i_run]) < 1e-6:
+                j_run += 1
+            if j_run - i_run > 1:
+                b0 = est_audio_beats[i_run]
+                b1 = est_audio_beats[j_run] if j_run < len(est_audio_beats) else (b0 + 0.75)
+                span = max(0.15, min(b1 - b0, 1.5))
+                count = j_run - i_run
+                for offset in range(count):
+                    est_audio_beats[i_run + offset] = b0 + (offset / count) * span * 0.85
+            i_run = j_run
+
         extra_events: list[dict[str, Any]] = []
-        for ac in audio_clusters:
+        ghost_notes: list[dict[str, Any]] = []
+        for a_idx, ac in enumerate(audio_clusters):
+            est_b = est_audio_beats[a_idx]
+            est_m = _measure_at_beat(est_b)
             for aud_ev in ac["events"]:
                 if int(aud_ev["_event_id"]) not in consumed_audio_ids:
-                    extra_events.append(_fmt(int(aud_ev["midi"])))
+                    m_val = int(aud_ev["midi"])
+                    fmt_item = _fmt(m_val)
+                    extra_events.append(fmt_item)
+                    ghost_notes.append(
+                        {
+                            "midi": m_val,
+                            "note": fmt_item["note"],
+                            "start_beat": round(est_b, 4),
+                            "duration_beats": 0.28,
+                            "measure": est_m,
+                        }
+                    )
 
         tp = len(correct_events)
         denom = tp + len(missing_events) + len(extra_events)
@@ -473,5 +714,8 @@ class ScoreFollower:
             "correct_events": correct_events,
             "missing_events": missing_events,
             "extra_events": extra_events,
+            "note_feedback": note_feedback,
+            "ghost_notes": ghost_notes,
+            "measure_summaries": _build_measure_summaries(note_feedback, ghost_notes),
             "sequence_accuracy": seq_f1,
         }

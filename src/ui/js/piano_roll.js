@@ -92,6 +92,8 @@ export class PianoRollController {
     this.usingToneClock = false;
 
     this.practiceHighlight = null; // { correct: Set, missing: Set, extra: Set }
+    this.practiceOverlay = null; // { visible, measureStart, measureEnd, startBeat, endBeat, hand, statusMap, ghostNotes, byMeasureKeys }
+    this._rangeEndBeat = null;
 
     this.soundPreset = readStoredSoundPreset();
     this.volume = readStoredVolume();
@@ -391,6 +393,8 @@ export class PianoRollController {
   loadScore(rollData) {
     this.stop();
     this.practiceHighlight = null;
+    this.practiceOverlay = null;
+    this._rangeEndBeat = null;
 
     this.notes = Array.isArray(rollData?.notes) ? rollData.notes : [];
     this.bpm = Number(rollData?.tempo_bpm) || 120;
@@ -421,6 +425,8 @@ export class PianoRollController {
     this.measureStartBeats.clear();
     this.sortedMeasureBounds = [];
     this.practiceHighlight = null;
+    this.practiceOverlay = null;
+    this._rangeEndBeat = null;
     this.currentBeat = LEAD_IN_BEATS;
     this.baseBeat = LEAD_IN_BEATS;
     this._emitPosition();
@@ -464,6 +470,7 @@ export class PianoRollController {
     const secPerBeat = 60 / this.bpm;
 
     for (const n of this.notes) {
+      if (this._rangeEndBeat !== null && n.start_beat >= this._rangeEndBeat) continue;
       const offsetBeats = n.start_beat - this.currentBeat;
       if (offsetBeats < 0) continue;
 
@@ -502,11 +509,30 @@ export class PianoRollController {
   }
 
   async play() {
+    this._rangeEndBeat = null;
+    await this._startPlaybackInternal();
+  }
+
+  async playRange(startBeat, endBeat) {
+    if (!this.notes.length) return;
+    if (this.practiceOverlay) {
+      this.practiceOverlay.visible = true;
+    }
+    const safeStart = Math.max(LEAD_IN_BEATS, Number(startBeat || 0) - 0.5);
+    const safeEnd = Math.min(this.totalBeats, Math.max(Number(endBeat || 0) + 0.35, safeStart + 1));
+    this.currentBeat = safeStart;
+    this.baseBeat = safeStart;
+    this._rangeEndBeat = safeEnd;
+    this._emitPosition();
+    await this._startPlaybackInternal();
+  }
+
+  async _startPlaybackInternal() {
     if (!this.notes.length) return;
     this.stopDemo();
     this.unlockAudioContext();
 
-    if (this.currentBeat >= this.totalBeats) {
+    if (this._rangeEndBeat === null && this.currentBeat >= this.totalBeats) {
       this.currentBeat = LEAD_IN_BEATS;
     }
     this.practiceHighlight = null;
@@ -531,6 +557,7 @@ export class PianoRollController {
   stop() {
     this._playGen += 1;
     this.playing = false;
+    this._rangeEndBeat = null;
     this._clearScheduledAudio();
     this.onPlayStateChange(false);
     this.draw();
@@ -538,7 +565,6 @@ export class PianoRollController {
 
   reset() {
     this.stop();
-    this.practiceHighlight = null;
     this.currentBeat = LEAD_IN_BEATS;
     this.baseBeat = LEAD_IN_BEATS;
     this._emitPosition();
@@ -598,8 +624,71 @@ export class PianoRollController {
     this.draw();
   }
 
+  _noteOverlayKey(measure, partIndex, midi, startBeat) {
+    return `${Number(measure)}:${Number(partIndex ?? 0)}:${Number(midi)}:${Math.round(Number(startBeat) * 100)}`;
+  }
+
+  setPracticeOverlay(evalResult) {
+    if (!evalResult) {
+      this.clearPracticeHighlight();
+      return;
+    }
+    const statusMap = new Map();
+    const byMeasureKeys = new Map();
+
+    const ensureMeasureBucket = (m) => {
+      const mk = Number(m);
+      if (!byMeasureKeys.has(mk)) {
+        byMeasureKeys.set(mk, { correct: new Set(), missing: new Set(), extra: new Set() });
+      }
+      return byMeasureKeys.get(mk);
+    };
+
+    for (const item of evalResult.note_feedback || []) {
+      const k = this._noteOverlayKey(item.measure, item.part_index, item.midi, item.start_beat);
+      if (!statusMap.has(k)) statusMap.set(k, []);
+      statusMap.get(k).push(item.status);
+      const bucket = ensureMeasureBucket(item.measure);
+      if (item.status === "correct") bucket.correct.add(Number(item.midi));
+      else bucket.missing.add(Number(item.midi));
+    }
+
+    const ghosts = Array.isArray(evalResult.ghost_notes) ? evalResult.ghost_notes : [];
+    for (const g of ghosts) {
+      ensureMeasureBucket(g.measure ?? evalResult.measure_start ?? 1).extra.add(Number(g.midi));
+    }
+
+    const mStart = Number(evalResult.measure_start ?? evalResult.target_measure ?? 1);
+    const mEnd = Number(evalResult.measure_end ?? mStart);
+    const startBeat = Number(evalResult.measure_start_beat ?? 0);
+    const endBeat = Math.max(Number(evalResult.region_end_beat ?? startBeat + 4), startBeat + 1);
+
+    this.practiceHighlight = null;
+    this.practiceOverlay = {
+      visible: true,
+      measureStart: mStart,
+      measureEnd: mEnd,
+      startBeat,
+      endBeat,
+      hand: evalResult.target_hand || "both",
+      statusMap,
+      ghostNotes: ghosts,
+      byMeasureKeys,
+    };
+    this.draw();
+  }
+
+  setPracticeOverlayVisible(visible) {
+    if (!this.practiceOverlay) return false;
+    this.practiceOverlay.visible = Boolean(visible);
+    this.draw();
+    return this.practiceOverlay.visible;
+  }
+
   clearPracticeHighlight() {
     this.practiceHighlight = null;
+    this.practiceOverlay = null;
+    this._rangeEndBeat = null;
     this.draw();
   }
 
@@ -704,9 +793,53 @@ export class PianoRollController {
       ctx.stroke();
     }
 
+    const ov = this.practiceOverlay && this.practiceOverlay.visible ? this.practiceOverlay : null;
+    if (ov) {
+      const yRegTop = Math.max(0, this._beatToY(ov.endBeat, H));
+      const yRegBot = Math.min(H, this._beatToY(ov.startBeat, H));
+      if (yRegBot > yRegTop) {
+        ctx.fillStyle = "rgba(255, 255, 255, 0.026)";
+        ctx.fillRect(0, yRegTop, W, yRegBot - yRegTop);
+      }
+      ctx.save?.();
+      ctx.setLineDash?.([5, 4]);
+      ctx.strokeStyle = "rgba(250, 204, 21, 0.42)";
+      ctx.lineWidth = 1;
+      for (const bMark of [ov.startBeat, ov.endBeat]) {
+        const ym = this._beatToY(bMark, H);
+        if (ym >= 0 && ym <= H) {
+          ctx.beginPath();
+          ctx.moveTo(0, ym);
+          ctx.lineTo(W, ym);
+          ctx.stroke();
+        }
+      }
+      ctx.restore?.();
+    }
+
     // Falling note bars
     const activeHands = new Map(); // midi -> "rh" | "lh" | "both"
+    const activePracticeKeys = new Map(); // midi -> "correct" | "missing" | "extra"
+    const consumedCounts = ov ? new Map() : null;
+
     for (const n of this.notes) {
+      const isRH = n.part_index === 0;
+      const hand = isRH ? "rh" : "lh";
+      let ovStatus = null;
+
+      if (ov) {
+        const handMatches = ov.hand === "both" || ov.hand === hand;
+        if (handMatches) {
+          const k = this._noteOverlayKey(n.measure, n.part_index, n.midi, n.start_beat);
+          const list = ov.statusMap.get(k);
+          if (list && list.length) {
+            const idx = consumedCounts.get(k) || 0;
+            ovStatus = list[Math.min(idx, list.length - 1)];
+            consumedCounts.set(k, idx + 1);
+          }
+        }
+      }
+
       const yTop = this._beatToY(n.start_beat + n.duration_beats, H);
       const yBottom = this._beatToY(n.start_beat, H);
       if (yTop > H || yBottom < 0) continue;
@@ -719,29 +852,87 @@ export class PianoRollController {
       const isActive =
         n.start_beat <= this.currentBeat &&
         this.currentBeat < n.start_beat + n.duration_beats;
-      const isRH = n.part_index === 0;
-      const hand = isRH ? "rh" : "lh";
+
       if (isActive) {
         const prev = activeHands.get(n.midi);
         activeHands.set(n.midi, prev && prev !== hand ? "both" : hand);
+        if (ovStatus) {
+          activePracticeKeys.set(n.midi, ovStatus);
+        }
       }
 
-      const fill = isRH
-        ? (isActive ? "#93c5fd" : "#60a5fa")
-        : (isActive ? "#c4b5fd" : "#a78bfa");
+      const radius = Math.min(3, noteH / 2);
+      if (ovStatus === "correct") {
+        ctx.globalAlpha = isActive ? 1.0 : 0.9;
+        ctx.fillStyle = isActive ? "#86efac" : "#22c55e";
+        ctx.beginPath();
+        ctx.roundRect(nx, yTop, nw, noteH, radius);
+        ctx.fill();
+      } else if (ovStatus === "missing") {
+        ctx.globalAlpha = 1.0;
+        ctx.fillStyle = isActive ? "rgba(251, 191, 36, 0.46)" : "rgba(245, 158, 11, 0.24)";
+        ctx.beginPath();
+        ctx.roundRect(nx, yTop, nw, noteH, radius);
+        ctx.fill();
+        ctx.save?.();
+        ctx.setLineDash?.([4, 3]);
+        ctx.strokeStyle = isActive ? "#fde047" : "#fbbf24";
+        ctx.lineWidth = 1.5;
+        ctx.stroke?.();
+        ctx.restore?.();
+      } else {
+        const fill = isRH
+          ? (isActive ? "#93c5fd" : "#60a5fa")
+          : (isActive ? "#c4b5fd" : "#a78bfa");
+        ctx.globalAlpha = ov ? (isActive ? 0.85 : 0.28) : (isActive ? 1.0 : 0.86);
+        ctx.fillStyle = fill;
+        ctx.beginPath();
+        ctx.roundRect(nx, yTop, nw, noteH, radius);
+        ctx.fill();
+      }
+    }
 
-      ctx.globalAlpha = isActive ? 1.0 : 0.86;
-      ctx.fillStyle = fill;
-      ctx.beginPath();
-      ctx.roundRect(nx, yTop, nw, noteH, Math.min(3, noteH / 2));
-      ctx.fill();
+    // Ghost notes (extra / wrong keys pressed in the recording)
+    if (ov && ov.ghostNotes?.length) {
+      ctx.globalAlpha = 0.94;
+      for (const gNote of ov.ghostNotes) {
+        const dur = Number(gNote.duration_beats) || 0.28;
+        const sb = Number(gNote.start_beat) || 0;
+        const yTop = this._beatToY(sb + dur, H);
+        const yBottom = this._beatToY(sb, H);
+        if (yTop > H || yBottom < 0) continue;
+
+        const isActive = sb <= this.currentBeat && this.currentBeat < sb + dur;
+        if (isActive && !activePracticeKeys.has(gNote.midi)) {
+          activePracticeKeys.set(gNote.midi, "extra");
+        }
+
+        const noteH = Math.max(yBottom - yTop - 1, 5);
+        const geom = this._keyGeometry(gNote.midi, W, KH);
+        const nx = geom.x + 1;
+        const nw = Math.max(geom.width - 2, 2);
+
+        ctx.fillStyle = isActive ? "#fb7185" : "rgba(244, 63, 94, 0.86)";
+        ctx.beginPath();
+        ctx.roundRect(nx, yTop, nw, noteH, Math.min(3, noteH / 2));
+        ctx.fill();
+        ctx.strokeStyle = "#fecdd3";
+        ctx.lineWidth = 1;
+        ctx.stroke?.();
+      }
     }
     ctx.globalAlpha = 1;
 
-    this._drawKeyboard(KW, KH, activeHands);
+    this._drawKeyboard(KW, KH, activeHands, activePracticeKeys);
   }
 
-  _resolveKeyFill(midi, isBlack, activeHands) {
+  _resolveKeyFill(midi, isBlack, activeHands, activePracticeKeys) {
+    if (activePracticeKeys && activePracticeKeys.size > 0) {
+      const pState = activePracticeKeys.get(midi);
+      if (pState === "correct") return isBlack ? "#16a34a" : "#22c55e";
+      if (pState === "missing") return isBlack ? "#d97706" : "#f59e0b";
+      if (pState === "extra") return isBlack ? "#e11d48" : "#f43f5e";
+    }
     const activeHand = activeHands.get(midi);
     if (activeHand === "lh") {
       return isBlack ? "#8b5cf6" : "#a78bfa";
@@ -752,6 +943,15 @@ export class PianoRollController {
     if (activeHand === "rh") {
       return isBlack ? "#3b82f6" : "#60a5fa";
     }
+    if (!this.playing && this.practiceOverlay && this.practiceOverlay.visible) {
+      const curM = this._estimateCurrentMeasure(this.currentBeat);
+      const mBucket = this.practiceOverlay.byMeasureKeys.get(curM);
+      if (mBucket) {
+        if (mBucket.missing.has(midi)) return isBlack ? "#d97706" : "#f59e0b";
+        if (mBucket.extra.has(midi)) return isBlack ? "#e11d48" : "#f43f5e";
+        if (mBucket.correct.has(midi)) return isBlack ? "#16a34a" : "#4ade80";
+      }
+    }
     if (this.practiceHighlight) {
       if (this.practiceHighlight.correct.has(midi)) return "#22c55e";
       if (this.practiceHighlight.missing.has(midi)) return "#f59e0b";
@@ -760,7 +960,7 @@ export class PianoRollController {
     return isBlack ? "#18181b" : "#f4f4f5";
   }
 
-  _drawKeyboard(W, H, activeHands) {
+  _drawKeyboard(W, H, activeHands, activePracticeKeys = null) {
     const kctx = this.keyCtx;
     kctx.clearRect(0, 0, W, H);
 
@@ -775,7 +975,7 @@ export class PianoRollController {
       const g = this._keyGeometry(midi, W, H);
       if (g.isBlack) continue;
 
-      kctx.fillStyle = this._resolveKeyFill(midi, false, activeHands);
+      kctx.fillStyle = this._resolveKeyFill(midi, false, activeHands, activePracticeKeys);
       kctx.fillRect(g.x + 0.4, 1, g.width - 0.8, g.height - 1.5);
 
       kctx.strokeStyle = "#d4d4d8";
@@ -784,7 +984,8 @@ export class PianoRollController {
 
       if (midi % 12 === 0) {
         const oct = Math.floor(midi / 12) - 1;
-        kctx.fillStyle = activeHands.has(midi) ? "#09090b" : "#71717a";
+        const isColored = activeHands.has(midi) || Boolean(activePracticeKeys?.has(midi));
+        kctx.fillStyle = isColored ? "#09090b" : "#71717a";
         kctx.font = `500 ${Math.max(8, Math.min(10, whiteW * 0.44))}px Inter, sans-serif`;
         kctx.textAlign = "center";
         kctx.fillText(`C${oct}`, g.x + g.width / 2, H - 5);
@@ -796,7 +997,7 @@ export class PianoRollController {
       const g = this._keyGeometry(midi, W, H);
       if (!g.isBlack) continue;
 
-      kctx.fillStyle = this._resolveKeyFill(midi, true, activeHands);
+      kctx.fillStyle = this._resolveKeyFill(midi, true, activeHands, activePracticeKeys);
       kctx.beginPath();
       kctx.roundRect(g.x, 1, g.width, g.height, [0, 0, 2.5, 2.5]);
       kctx.fill();
@@ -819,9 +1020,10 @@ export class PianoRollController {
         nextBeat = this.baseBeat + elapsedSec * (this.bpm / 60);
       }
 
+      const stopBeat = this._rangeEndBeat !== null ? Math.min(this._rangeEndBeat, this.totalBeats) : this.totalBeats;
       this.currentBeat = nextBeat;
-      if (this.currentBeat >= this.totalBeats) {
-        this.currentBeat = this.totalBeats;
+      if (this.currentBeat >= stopBeat) {
+        this.currentBeat = stopBeat;
         this.stop();
       }
       this._emitPosition();
