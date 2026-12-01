@@ -1,5 +1,5 @@
 """
-FastAPI backend for Piano AI Studio.
+FastAPI backend for Pianora Studio.
 Serves the minimalist HTML/CSS/JS workspace and exposes score, practice, and RAG endpoints.
 """
 
@@ -44,7 +44,7 @@ from src.config import (
 
 UI_DIR = os.path.join(PROJECT_ROOT, "src", "ui")
 
-app = FastAPI(title="Piano AI Studio", version="2.0.0")
+app = FastAPI(title="Pianora Studio", version="2.0.0")
 
 
 @app.middleware("http")
@@ -90,8 +90,17 @@ _DEMO_CLIP_CACHE: dict[str, Any] | None = None
 _EMBEDDER_SINGLETON: Any = None
 _CHATBOT_SINGLETON: Any = None
 _TRACKER_SINGLETON: Any = None
+_LIBRARY_RETRIEVER_SINGLETON: Any = None
 _RUNTIME_SLM_MODEL: str = OLLAMA_MODEL_NAME
 _RUNTIME_EMBED_DEVICE: str = EMBEDDING_DEVICE
+
+
+def _get_library_retriever():
+    global _LIBRARY_RETRIEVER_SINGLETON
+    if _LIBRARY_RETRIEVER_SINGLETON is None:
+        from src.library.catalog import LibraryCatalogRetriever
+        _LIBRARY_RETRIEVER_SINGLETON = LibraryCatalogRetriever()
+    return _LIBRARY_RETRIEVER_SINGLETON
 
 
 def _get_embedder():
@@ -621,9 +630,13 @@ def _evaluate_practice_sync(
 
 
 class ChatRequest(BaseModel):
-    session_id: str
+    session_id: str = ""
     message: str
     history: list[dict[str, str]] = []
+
+
+class OpenLibraryRequest(BaseModel):
+    previous_session_id: str = ""
 
 
 @app.get("/", include_in_schema=False)
@@ -640,6 +653,239 @@ async def health_check():
 @app.get("/api/models")
 async def list_models():
     return {"models": get_pipeline_models_metadata()}
+
+
+def _open_library_song_sync(
+    song_id: str,
+    previous_session_id: str = "",
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> ScoreSession:
+    """Load a pre-existing benchmark song (GT .mxl/.musicxml + optional .pdf pages) into a live ScoreSession."""
+    from src.library.catalog import get_library_song
+    from src.omr.sheet_layout import build_sheet_layout
+
+    def _emit(percent: int, message: str) -> None:
+        if progress_cb is not None:
+            progress_cb({"type": "progress", "percent": percent, "message": message})
+
+    song = get_library_song(song_id)
+    if not song:
+        raise FileNotFoundError(f"Không tìm thấy bài '{song_id}' trong Kho bản nhạc.")
+
+    score_path = os.path.join(PROJECT_ROOT, song["score_relpath"])
+    if not os.path.isfile(score_path):
+        raise FileNotFoundError(f"File bản nhạc không tồn tại trên ổ cứng: {song['score_relpath']}")
+
+    _emit(10, f"Đang chuẩn bị bản nhạc {song['title']}...")
+
+    if previous_session_id:
+        old_sess = _SESSIONS.pop(previous_session_id, None)
+        _cleanup_session_files(old_sess)
+
+    session_id = uuid.uuid4().hex
+    out_dir = os.path.abspath(os.path.join(PROJECT_ROOT, RAW_MUSICXML_DIR))
+    os.makedirs(out_dir, exist_ok=True)
+    session_pages_dir = os.path.join(out_dir, "_session_pages", session_id)
+    session_page_paths: list[str] = []
+
+    pdf_rel = song.get("pdf_relpath")
+    if pdf_rel:
+        abs_pdf = os.path.join(PROJECT_ROOT, pdf_rel)
+        if os.path.isfile(abs_pdf):
+            _emit(22, "Đang tách trang tờ nhạc gốc...")
+            try:
+                from src.omr.pdf_utils import render_pdf_to_pngs
+
+                with tempfile.TemporaryDirectory() as tmp_d:
+                    rendered = render_pdf_to_pngs(abs_pdf, tmp_d, song_id, dpi=165)
+                    if rendered:
+                        os.makedirs(session_pages_dir, exist_ok=True)
+                        for idx_p, src_p in enumerate(rendered):
+                            dst_p = os.path.join(session_pages_dir, f"page_{idx_p}.png")
+                            shutil.copy2(src_p, dst_p)
+                            session_page_paths.append(dst_p)
+            except Exception:
+                pass
+
+    qa_chain = None
+    rag_ready = False
+    rag_error = None
+
+    _emit(48, "Đang đọc nốt Piano Roll & phân tích độ khó...")
+    try:
+        from src.parser.mxml_parser import MusicXMLParser
+        from src.analyzer.difficulty_scorer import DifficultyScorer
+        from src.analyzer.practice_advisor import PracticeAdvisor
+
+        parser = MusicXMLParser()
+        parsed_score = parser.parse_score(score_path)
+        roll_data = parser.parse_to_roll(score_path, fix_omr_lh_octave=False, score=parsed_score)
+        metrics = DifficultyScorer().analyze(score_path, score=parsed_score)
+        advisor = PracticeAdvisor()
+        hardest = advisor.get_hardest_measures(score_path, score=parsed_score)
+        plan = advisor.generate_practice_plan(score_path, metrics, score=parsed_score, hardest=hardest)
+        analysis_payload = {
+            "metrics": metrics,
+            "hardest_measures": hardest,
+            "practice_plan": plan,
+        }
+        _emit(76, "Đang nạp dữ liệu cho Gia sư AI...")
+        try:
+            global_summary, measure_docs = parser.parse_to_rag_documents(
+                score_path,
+                score=parsed_score,
+                analysis=analysis_payload,
+                roll_data=roll_data,
+            )
+            embedder = _get_embedder()
+            vector_store = embedder.embed_documents(measure_docs)
+            chatbot = _get_chatbot()
+            qa_chain = chatbot.get_qa_chain(
+                vector_store,
+                score_summary=global_summary,
+                measure_docs=measure_docs,
+            )
+            rag_ready = True
+        except Exception as e:
+            rag_error = str(e)
+    except ImportError as e:
+        # Lightweight stdlib XML fallback when music21 is absent in minimal test runners
+        rag_error = str(e)
+        clip_full = _extract_benchmark_demo_clip(
+            mxl_path=score_path,
+            max_systems=9999,
+            default_bpm=int(song.get("tempo_bpm", 92)),
+        )
+        roll_data = {
+            "notes": clip_full["notes"],
+            "tempo_bpm": clip_full["tempo_bpm"],
+            "time_signature": clip_full["time_signature"],
+            "total_beats": clip_full["total_beats"],
+        }
+        analysis_payload = {
+            "metrics": {
+                "overall": song.get("difficulty", 5.0),
+                "key": song.get("key", "C major"),
+                "time_signature": song.get("time_signature", "4/4"),
+                "tempo": song.get("tempo_bpm", 92),
+                "total_measures": song.get("total_measures", clip_full["measures"]),
+                "key_complexity": 4.0,
+                "rhythmic_complexity": 4.5,
+                "chord_density": 4.5,
+                "hand_span": 5.0,
+                "note_density": 4.5,
+                "range": 5.0,
+            },
+            "hardest_measures": [],
+            "practice_plan": f"**{song['title']}** ({song.get('lh_style', '')})",
+        }
+
+    _emit(94, "Đang đồng bộ khuông nhạc với Piano Roll...")
+    sheet_layout = build_sheet_layout(
+        score_path,
+        roll_data=roll_data,
+        page_image_paths=session_page_paths,
+    )
+
+    session = ScoreSession(
+        session_id=session_id,
+        filename=song["title"],
+        musicxml_path=score_path,
+        musicxml_name=os.path.basename(score_path),
+        omr_engine="library",
+        roll_data=roll_data,
+        analysis=analysis_payload,
+        qa_chain=qa_chain,
+        rag_ready=rag_ready,
+        rag_error=rag_error,
+        warnings=[],
+        page_image_paths=session_page_paths,
+        pages_dir=session_pages_dir if session_page_paths else None,
+        sheet_layout=sheet_layout,
+    )
+    _store_session(session)
+    return session
+
+
+@app.get("/api/library")
+async def list_library_songs():
+    from src.library.catalog import load_library_catalog
+
+    songs = await run_in_threadpool(load_library_catalog)
+    return {"songs": songs, "total": len(songs)}
+
+
+@app.post("/api/library/sync")
+async def sync_library_endpoint():
+    from src.library.catalog import sync_library_catalog
+
+    res = await run_in_threadpool(sync_library_catalog, force_rescan=True)
+    _get_library_retriever().invalidate()
+    return res
+
+
+@app.get("/api/library/{song_id}/thumbnail")
+async def get_library_song_thumbnail(song_id: str):
+    from src.library.catalog import ensure_song_thumbnail, get_library_song
+
+    song = await run_in_threadpool(get_library_song, song_id)
+    if not song:
+        raise HTTPException(status_code=404, detail="Library song not found.")
+    thumb_path = await run_in_threadpool(ensure_song_thumbnail, song)
+    return FileResponse(
+        thumb_path,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.post("/api/library/{song_id}/open")
+async def open_library_song(
+    song_id: str,
+    request: Request,
+    payload: OpenLibraryRequest | None = None,
+):
+    prev_id = payload.previous_session_id.strip() if payload and payload.previous_session_id else ""
+    accept = request.headers.get("accept", "") if request is not None else ""
+
+    if "application/x-ndjson" in accept:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        def _push_evt(evt: dict[str, Any]) -> None:
+            loop.call_soon_threadsafe(q.put_nowait, evt)
+
+        def _worker() -> None:
+            try:
+                sess = _open_library_song_sync(song_id, prev_id, progress_cb=_push_evt)
+                _push_evt({"type": "result", "data": _serialize_session(sess)})
+            except Exception as exc:
+                _push_evt({"type": "error", "detail": str(exc)})
+            finally:
+                loop.call_soon_threadsafe(q.put_nowait, None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+        async def _stream_open():
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                yield json.dumps(item, ensure_ascii=False) + "\n"
+
+        return StreamingResponse(
+            _stream_open(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    try:
+        sess = await run_in_threadpool(_open_library_song_sync, song_id, prev_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Không thể mở bài nhạc: {exc}")
+    return _serialize_session(sess)
 
 
 def _extract_benchmark_demo_clip(
@@ -945,18 +1191,40 @@ def _format_ollama_error(err_msg: str) -> str:
 
 @app.post("/api/chat")
 async def chat_with_tutor(payload: ChatRequest, request: Request):
-    session = _SESSIONS.get(payload.session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Score session not found. Please upload a score first.")
-
-    if not session.rag_ready or session.qa_chain is None:
-        detail = session.rag_error or "RAG tutor is not initialized for this score."
-        raise HTTPException(status_code=503, detail=f"RAG unavailable: {detail}")
+    from src.library.catalog import load_library_catalog
 
     question = payload.message.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
+    sid = (payload.session_id or "").strip()
+    session: ScoreSession | None = None
+    if sid:
+        session = _SESSIONS.get(sid)
+        if not session:
+            raise HTTPException(status_code=404, detail="Score session not found. Please upload a score first.")
+        if not session.rag_ready or session.qa_chain is None:
+            detail = session.rag_error or "RAG tutor is not initialized for this score."
+            raise HTTPException(status_code=503, detail=f"RAG unavailable: {detail}")
+
+    def _prepare_library_ctx() -> str:
+        try:
+            songs = load_library_catalog()
+            active_metrics = (session.analysis or {}).get("metrics", {}) if session else None
+            # Reuse initialized embedder for Qdrant `song_library_catalog` when available
+            emb = _EMBEDDER_SINGLETON
+            return _get_library_retriever().retrieve_relevant_songs(
+                question,
+                songs=songs,
+                active_score_info=active_metrics,
+                embedder=emb,
+                top_k=8,
+            )
+        except Exception:
+            return ""
+
+    library_ctx = await run_in_threadpool(_prepare_library_ctx)
+    active_chain = session.qa_chain if session else None
     chatbot = _get_chatbot()
     accept = request.headers.get("accept", "")
 
@@ -970,7 +1238,12 @@ async def chat_with_tutor(payload: ChatRequest, request: Request):
         def _worker() -> None:
             full_parts: list[str] = []
             try:
-                for delta in chatbot.stream_answer(question, session.qa_chain, payload.history):
+                for delta in chatbot.stream_answer(
+                    question,
+                    active_chain,
+                    payload.history,
+                    library_context=library_ctx,
+                ):
                     full_parts.append(delta)
                     _push({"type": "token", "delta": delta})
                 _push({"type": "done", "answer": "".join(full_parts)})
@@ -995,7 +1268,13 @@ async def chat_with_tutor(payload: ChatRequest, request: Request):
         )
 
     try:
-        answer = await run_in_threadpool(chatbot.get_answer, question, session.qa_chain, payload.history)
+        answer = await run_in_threadpool(
+            chatbot.get_answer,
+            question,
+            active_chain,
+            payload.history,
+            library_ctx,
+        )
         return {"answer": answer}
     except Exception as e:
         err_msg = str(e)
@@ -1006,7 +1285,7 @@ async def chat_with_tutor(payload: ChatRequest, request: Request):
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Piano AI Studio — Local FastAPI Server & Web Workspace",
+        description="Pianora Studio — Local FastAPI Server & Web Workspace",
     )
     presets_help = ", ".join(f"{k} -> {v}" for k, v in SLM_PRESETS.items())
     parser.add_argument("--slm", "--model", dest="slm", default=os.getenv("PIANO_AI_OLLAMA_MODEL", OLLAMA_MODEL_NAME), help=f"Local Ollama SLM model or alias ({presets_help}). Default: %(default)s")
@@ -1040,7 +1319,7 @@ if __name__ == "__main__":
     cli_args = build_arg_parser().parse_args()
     active_slm, active_embed_dev = apply_cli_args(cli_args)
     print(
-        f"Piano AI Studio | SLM: {active_slm} | Embed device: {active_embed_dev} "
+        f"Pianora Studio | SLM: {active_slm} | Embed device: {active_embed_dev} "
         f"| http://{cli_args.host}:{cli_args.port}"
     )
     uvicorn.run(app, host=cli_args.host, port=cli_args.port, reload=False)

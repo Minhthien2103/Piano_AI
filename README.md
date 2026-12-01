@@ -1,6 +1,6 @@
-# 🎹 Piano AI
+# 🎹 Pianora
 
-Piano AI is a **local-first, acoustic-only** full-stack practice studio that helps piano players convert sheet music into playable scores, understand music theory, hear realistic multi-instrument previews, and verify acoustic practice recordings without requiring MIDI keyboards or paid cloud LLM APIs.
+Pianora is a **local-first, acoustic-only** full-stack practice studio that helps piano players convert sheet music into playable scores, understand music theory, hear realistic multi-instrument previews, and verify acoustic practice recordings without requiring MIDI keyboards or paid cloud LLM APIs.
 
 ---
 

@@ -1,4 +1,4 @@
-# Application Runbook: Piano AI Studio (FastAPI + Web UI)
+# Application Runbook: Pianora Studio (FastAPI + Web UI)
 
 ## Scope
 
@@ -49,7 +49,7 @@ Local Windows development and execution for the FastAPI web server (`src/app/mai
 ## Readiness
 
 - `GET http://127.0.0.1:8000/api/health` returns `{"status": "ok", "active_sessions": 0}`.
-- Browser loads the minimalist **Piano AI** workspace at `http://127.0.0.1:8000`.
+- Browser loads the minimalist **Pianora** workspace at `http://127.0.0.1:8000`.
 
 ## Deterministic State & Offline Component Checks
 

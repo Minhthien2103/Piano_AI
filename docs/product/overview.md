@@ -1,8 +1,8 @@
-# Product Overview: Piano AI Tutor (Piano RAG Web)
+# Product Overview: Pianora Tutor (Piano RAG Web)
 
 ## Purpose
 
-Piano AI Tutor helps acoustic piano players go from raw sheet music (photo, PDF, or MusicXML) to a structured, AI-assisted practice session without requiring MIDI hardware or paid cloud AI APIs.
+Pianora Tutor helps acoustic piano players go from raw sheet music (photo, PDF, or MusicXML) to a structured, AI-assisted practice session without requiring MIDI hardware or paid cloud AI APIs.
 
 Primary reference: [`../../README.md`](../../README.md).
 

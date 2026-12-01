@@ -360,7 +360,7 @@ def run_audio_benchmark(run_wav_inference: bool = False, include_demo_haru: bool
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Piano AI Phase 3 Audio & Score Alignment Benchmark")
+    parser = argparse.ArgumentParser(description="Pianora Phase 3 Audio & Score Alignment Benchmark")
     parser.add_argument("--live-wav", action="store_true", help="Re-run basic-pitch on data/audio/test/*.wav")
     parser.add_argument("--demo-haru", action="store_true", help="Evaluate data/audio/demo/Haru_haru* against sheet")
     args = parser.parse_args()

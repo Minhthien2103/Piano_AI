@@ -9,7 +9,7 @@ Start with the smallest authoritative surface.
 - [`patterns/encoding-invariants.md`](patterns/encoding-invariants.md): turn accepted architecture, reliability, security, and quality rules into native mechanical validation.
 - `templates/`: decision, execution-plan, runbook, and Harness-improvement templates.
 
-## Piano AI Product & Operations
+## Pianora Product & Operations
 
 - [`product/overview.md`](product/overview.md): product scope, user journey, implemented capabilities, and explicit non-goals.
 - [`models.md`](models.md): complete inventory of AI models & engines across the pipeline, config overrides (`src/config.py`), and upgrade candidates.

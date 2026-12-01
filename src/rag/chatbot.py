@@ -16,6 +16,62 @@ _MEASURE_SINGLE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# CJK Unified Ideographs + Extensions (Chinese/Kanji characters)
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z\u00C0-\u1EF9]{2,}")
+_VI_DIACRITIC_RE = re.compile(
+    r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
+    re.IGNORECASE,
+)
+_VI_WORDS_RE = re.compile(
+    r"\b(?:tôi|toi|bạn|ban|bài|bai|nhạc|nhac|đánh|danh|nhịp|nhip|hợp\s*âm|hop\s*am|tay\s*trái|tay\s*trai|tay\s*phải|tay\s*phai|giọng|giong|tập|tap|gợi\s*ý|goi\s*y|cho|của|cua|trong|này|nay|như|nhu|thế\s*nào|the\s*nao|không|khong|với|voi)\b",
+    re.IGNORECASE,
+)
+_EN_WORDS_RE = re.compile(
+    r"\b(?:what|how|which|explain|suggest|recommend|measure|measures|chord|chords|hand|practice|play|key|tempo|please|can\s+you)\b",
+    re.IGNORECASE,
+)
+
+
+def contains_cjk(text: str) -> bool:
+    return bool(text and _CJK_RE.search(text))
+
+
+def _strip_cjk(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _CJK_RE.sub("", text)
+    return re.sub(r"[，。！？；：“”‘’【】（）《》、]", " ", cleaned)
+
+
+def detect_query_language(query: str) -> str:
+    """Detect target response language ('vi', 'en', or 'cjk' only if user wrote CJK)."""
+    q = (query or "").strip()
+    if contains_cjk(q):
+        return "cjk"
+    if _VI_DIACRITIC_RE.search(q) or _VI_WORDS_RE.search(q):
+        return "vi"
+    if _EN_WORDS_RE.search(q):
+        return "en"
+    # Default to Vietnamese for this Vietnamese UI workspace
+    return "vi"
+
+
+def _build_language_directive(lang: str) -> str:
+    if lang == "en":
+        return (
+            "[MANDATORY LANGUAGE RULE: Respond 100% in natural ENGLISH. "
+            "STRICTLY FORBIDDEN to output any Chinese or Hanzi characters.]\n"
+            "Answer in English:"
+        )
+    if lang == "cjk":
+        return "Answer:"
+    return (
+        "[QUY TẮC NGÔN NGỮ BẮT BUỘC: Trả lời 100% bằng TIẾNG VIỆT tự nhiên, rõ ràng. "
+        "TUYỆT ĐỐI NGHIÊM CẤM viết bất kỳ chữ Hán / tiếng Trung Quốc nào.]\n"
+        "Trả lời bằng Tiếng Việt:"
+    )
+
 
 def extract_requested_measures(query: str, max_measures: int = 10) -> list[int]:
     """
@@ -107,35 +163,142 @@ class HybridScoreSessionChain:
 
     def _format_prompt(self, inputs: dict[str, Any]) -> str:
         query = str(inputs.get("input", "")).strip()
-        history_text = str(inputs.get("history", "")).strip() or "None"
-        context = self.retrieve_context(query)
+        lang = detect_query_language(query)
+        history_text = str(inputs.get("history", "")).strip() or "Không có"
+        library_context = str(inputs.get("library_context", "")).strip() or "Không có"
+        context = (
+            self.retrieve_context(query)
+            if (self.vector_store is not None or self.measures_by_num)
+            else "Chưa mở bản nhạc cụ thể (người dùng đang hỏi tư vấn chung / tìm bài trong kho)."
+        )
 
         return self.prompt.format(
-            score_overview=self.score_summary or "Not available.",
+            score_overview=self.score_summary or "Chưa mở bản nhạc cụ thể.",
             context=context,
+            library_context=library_context,
             history=history_text,
             input=query,
+            lang_directive=_build_language_directive(lang),
+        )
+
+    def _build_cjk_retry_prompt(self, base_prompt: str, lang: str) -> str:
+        if lang == "en":
+            return (
+                base_prompt
+                + "\n\n[SYSTEM OVERRIDE: Your previous draft contained Chinese characters, which is FORBIDDEN. "
+                "Rewrite the ENTIRE response strictly in 100% ENGLISH with ZERO Chinese characters!]\nEnglish response:"
+            )
+        return (
+            base_prompt
+            + "\n\n[CẢNH BÁO HỆ THỐNG: Bản nháp trước của bạn bị lẫn chữ Trung Quốc. "
+            "HÃY VIẾT LẠI TOÀN BỘ CÂU TRẢ LỜI BẰNG 100% TIẾNG VIỆT TỰ NHIÊN, TUYỆT ĐỐI KHÔNG DÙNG BẤT KỲ CHỮ HÁN NÀO!]\n"
+            "Câu trả lời hoàn toàn bằng Tiếng Việt:"
         )
 
     def invoke(self, inputs: dict[str, Any]) -> dict[str, str]:
+        query = str(inputs.get("input", "")).strip()
+        lang = detect_query_language(query)
         formatted = self._format_prompt(inputs)
         msg = self.llm.invoke(formatted)
         answer = msg.content if hasattr(msg, "content") else str(msg)
+
+        if lang != "cjk" and contains_cjk(answer):
+            retry_msg = self.llm.invoke(self._build_cjk_retry_prompt(formatted, lang))
+            retry_ans = retry_msg.content if hasattr(retry_msg, "content") else str(retry_msg)
+            answer = _strip_cjk(retry_ans) if contains_cjk(retry_ans) else retry_ans
+
         return {"answer": answer}
 
     def stream(self, inputs: dict[str, Any]):
-        """Yield response text chunks as the local LLM generates tokens."""
+        """
+        Yield response text chunks as the local LLM generates tokens.
+        Includes a lookahead CJK gatekeeper that intercepts Qwen Chinese-drift on the opening
+        tokens before anything leaks to the UI and seamlessly retries in Vietnamese/English.
+        """
+        query = str(inputs.get("input", "")).strip()
+        lang = detect_query_language(query)
         formatted = self._format_prompt(inputs)
-        if hasattr(self.llm, "stream"):
-            for chunk in self.llm.stream(formatted):
-                delta = chunk.content if hasattr(chunk, "content") else str(chunk)
-                if delta:
-                    yield delta
-        else:
-            msg = self.llm.invoke(formatted)
-            answer = msg.content if hasattr(msg, "content") else str(msg)
-            if answer:
-                yield answer
+
+        if not hasattr(self.llm, "stream"):
+            res = self.invoke(inputs)
+            if res["answer"]:
+                yield res["answer"]
+            return
+
+        buffer = ""
+        flushed = False
+        cjk_tripped = False
+
+        for chunk in self.llm.stream(formatted):
+            delta = chunk.content if hasattr(chunk, "content") else str(chunk)
+            if not delta:
+                continue
+            if lang != "cjk" and contains_cjk(delta):
+                if not flushed:
+                    cjk_tripped = True
+                    break
+                # Late mid-stream slip: strip extraneous CJK characters cleanly without breaking flow
+                cleaned_delta = _strip_cjk(delta)
+                if cleaned_delta:
+                    yield cleaned_delta
+                continue
+            if not flushed:
+                buffer += delta
+                if lang == "cjk" or _LATIN_WORD_RE.search(buffer) or len(buffer) >= 48:
+                    yield buffer
+                    buffer = ""
+                    flushed = True
+            else:
+                yield delta
+
+        if not cjk_tripped:
+            if buffer:
+                yield buffer
+            return
+
+        # Early CJK drift intercepted before anything leaked to UI -> retry with hard override
+        retry_prompt = self._build_cjk_retry_prompt(formatted, lang)
+        retry_yielded_text = False
+        for chunk in self.llm.stream(retry_prompt):
+            delta = chunk.content if hasattr(chunk, "content") else str(chunk)
+            if not delta:
+                continue
+            safe_delta = _strip_cjk(delta) if contains_cjk(delta) else delta
+            if re.search(r"[A-Za-z0-9\u00C0-\u1EF9]", safe_delta):
+                retry_yielded_text = True
+            if safe_delta.strip() or retry_yielded_text:
+                yield safe_delta
+        if not retry_yielded_text:
+            yield (
+                "Xin lỗi, phản hồi nháp bị lệch ngôn ngữ nên đã được chặn. Bạn hãy bấm nút gửi lại nhé."
+                if lang != "en"
+                else "Sorry, the draft response drifted out of language and was blocked. Please retry."
+            )
+
+
+class _SystemLockedChatOllama:
+    """
+    Wraps ChatOllama so Ollama's default Alibaba Qwen system prompt ('You are Qwen...')
+    is explicitly replaced by a Vietnamese/English Music Tutor SystemMessage.
+    """
+
+    def __init__(self, chat_ollama: Any, system_instruction: str):
+        self._base = chat_ollama
+        self._system_instruction = system_instruction
+
+    def _to_messages(self, prompt_text: str):
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        return [
+            SystemMessage(content=self._system_instruction),
+            HumanMessage(content=prompt_text),
+        ]
+
+    def invoke(self, prompt_text: str):
+        return self._base.invoke(self._to_messages(prompt_text))
+
+    def stream(self, prompt_text: str):
+        yield from self._base.stream(self._to_messages(prompt_text))
 
 
 class MusicTutorChatbot:
@@ -144,19 +307,29 @@ class MusicTutorChatbot:
         from langchain_core.prompts import PromptTemplate
 
         self.model_name = model_name
-        self.llm = ChatOllama(model=model_name, temperature=temperature)
+        raw_llm = ChatOllama(model=model_name, temperature=temperature)
+        top_system_lock = (
+            "Bạn là Gia sư Piano & Nhạc lý thông minh của ứng dụng Pianora Studio.\n"
+            "QUY TẮC TỐI THƯỢNG: Luôn trả lời cùng ngôn ngữ với câu hỏi của người dùng "
+            "(mặc định là TIẾNG VIỆT chuẩn, tự nhiên). "
+            "TUYỆT ĐỐI NGHIÊM CẤM sinh chữ Hán hay tiếng Trung Quốc (Chinese / Hanzi) trong mọi câu trả lời."
+        )
+        self.llm = _SystemLockedChatOllama(raw_llm, top_system_lock)
 
         system_prompt = (
-            "You are an expert music theory tutor and piano teacher.\n"
-            "Use BOTH the Global Score Overview and the Retrieved Measures below to answer accurately.\n"
-            "- Note formatting: durations use w (whole), h (half), q (quarter), e (eighth), 16th/32nd, '.' for dotted, '~' for tied notes.\n"
-            "- Be concrete about Right Hand (RH) vs Left Hand (LH) and measure numbers.\n"
-            "- If a detail is missing or unclear (for example due to OMR errors), say so honestly and answer using general music theory.\n"
-            "- IMPORTANT: Always answer in the exact same language as the user's question.\n\n"
-            "Global Score Overview:\n{score_overview}\n\n"
-            "Retrieved Score Context:\n{context}\n\n"
-            "Recent Conversation:\n{history}\n\n"
-            "Current Question:\n{input}"
+            "Hãy dựa vào Tổng quan bản nhạc, Ngữ cảnh ô nhịp (nếu đang mở bài) và Danh sách bài có sẵn trong Kho nhạc bên dưới để tư vấn chính xác.\n"
+            "- Ký hiệu trường độ nốt: w (tròn), h (trắng), q (đen), e (móc đơn), 16th/32nd (móc kép/móc tam), '.' (chấm dôi), '~' (nối ngân tie).\n"
+            "- Khi giải thích bản nhạc đang mở, luôn chỉ rõ Tay phải (RH), Tay trái (LH) và số Ô nhịp.\n"
+            "- KHI GỢI Ý BÀI HÁT / TÌM BÀI TƯƠNG TỰ:\n"
+            "  1) Ưu tiên gợi ý các bài phù hợp có trong mục 'Kho Bản Nhạc Pianora' bên dưới (giải thích rõ vì sao hợp về kiểu đệm tay trái, nhịp, độ khó hoặc cảm xúc), và BẮT BUỘC gắn thẻ [[song:SONG_ID|Tên Bài]] cho mỗi bài trong kho để giao diện hiện nút Tập ngay.\n"
+            "  2) Có thể gợi ý thêm 1–3 bài nổi tiếng bên ngoài cùng phong cách (ghi rõ là bài ngoài kho).\n"
+            "- Nếu thông tin ô nhịp chưa rõ, hãy nói thẳng và hướng dẫn dựa trên nhạc lý chuẩn.\n\n"
+            "Tổng quan bản nhạc đang mở:\n{score_overview}\n\n"
+            "Chi tiết ô nhịp liên quan:\n{context}\n\n"
+            "Kho Bản Nhạc Pianora (Các bài phù hợp nhất):\n{library_context}\n\n"
+            "Hội thoại gần đây:\n{history}\n\n"
+            "Câu hỏi hiện tại:\n{input}\n\n"
+            "{lang_directive}"
         )
         self.prompt = PromptTemplate.from_template(system_prompt)
 
@@ -186,37 +359,60 @@ class MusicTutorChatbot:
             top_k=RAG_TOP_K,
         )
 
-    def _build_history_text(self, history: list[dict] | None) -> str:
+    def _build_history_text(self, history: list[dict] | None, allow_cjk: bool = False) -> str:
         if not history:
             return ""
         recent = history[-6:]
-        return "\n".join(
-            f"{m.get('role', 'user').capitalize()}: {m.get('content', '')}"
-            for m in recent
-            if m.get("content")
-        )
+        lines = []
+        for m in recent:
+            content = str(m.get("content", "")).strip()
+            if not content:
+                continue
+            if not allow_cjk and contains_cjk(content):
+                # Drop or scrub prior Chinese-glitched turns so they never poison Qwen's next turn
+                content = _strip_cjk(content).strip()
+                if len(content) < 4:
+                    continue
+            lines.append(f"{m.get('role', 'user').capitalize()}: {content}")
+        return "\n".join(lines)
 
     def get_answer(
         self,
         query: str,
-        qa_chain: HybridScoreSessionChain,
+        qa_chain: HybridScoreSessionChain | None = None,
         history: list[dict] | None = None,
+        library_context: str = "",
     ) -> str:
         """
-        Query the hybrid chain with clean separation between retrieval query and chat history.
+        Query the hybrid chain (or standalone catalog chain when no sheet is open).
         """
-        history_text = self._build_history_text(history)
-        response = qa_chain.invoke({"input": query, "history": history_text})
+        chain = qa_chain or self.get_qa_chain(vector_store=None, score_summary="", measure_docs=None)
+        history_text = self._build_history_text(history, allow_cjk=contains_cjk(query))
+        response = chain.invoke(
+            {
+                "input": query,
+                "history": history_text,
+                "library_context": library_context,
+            }
+        )
         return response["answer"]
 
     def stream_answer(
         self,
         query: str,
-        qa_chain: HybridScoreSessionChain,
+        qa_chain: HybridScoreSessionChain | None = None,
         history: list[dict] | None = None,
+        library_context: str = "",
     ):
         """
-        Stream answer tokens progressively from the hybrid RAG chain.
+        Stream answer tokens progressively from the hybrid RAG chain (or standalone catalog chain).
         """
-        history_text = self._build_history_text(history)
-        yield from qa_chain.stream({"input": query, "history": history_text})
+        chain = qa_chain or self.get_qa_chain(vector_store=None, score_summary="", measure_docs=None)
+        history_text = self._build_history_text(history, allow_cjk=contains_cjk(query))
+        yield from chain.stream(
+            {
+                "input": query,
+                "history": history_text,
+                "library_context": library_context,
+            }
+        )

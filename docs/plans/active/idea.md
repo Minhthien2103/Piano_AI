@@ -5,5 +5,6 @@
 - It should has a shop/market thing like where people can go there and select the available song we have (Those .xml will be ready in our Database) so they can learn it immediately instead finding the sheet and give it to us
 - Add SMT++ model as a (ProMax model, it has better accuracy then both the HOMR and Audiveris. Current SMT++: https://huggingface.co/PRAIG/smt-fp-grandstaff/tree/main)
 - Deploy to a GPU server (Modal website GPU server - free 30$/month)
+- Learning mode (Change the working method of the piano roll: It roll until note touch the keyboard, at that moment: It waiting until hear the exact note has been played from user, then the roll continue to roll to the next note -> Should need a better and faster note processing in the back)
 
 

@@ -1,6 +1,6 @@
 # Pipeline Models & Engines Registry
 
-This document inventories every AI model, signal-processing algorithm, and symbolic engine used across **Piano AI**, along with its configuration hook in [`../src/config.py`](../src/config.py) and candidate upgrade paths.
+This document inventories every AI model, signal-processing algorithm, and symbolic engine used across **Pianora**, along with its configuration hook in [`../src/config.py`](../src/config.py) and candidate upgrade paths.
 
 ## Active Pipeline Inventory
 

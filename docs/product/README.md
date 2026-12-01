@@ -10,7 +10,7 @@ files after actual product domains, such as `overview.md`, `billing.md`,
 
 ## Current Product Contract
 
-- [`overview.md`](overview.md): Piano AI Tutor (Piano RAG Web) vision, end-to-end user flow, feature status, and explicit non-goals.
+- [`overview.md`](overview.md): Pianora Tutor (Piano RAG Web) vision, end-to-end user flow, feature status, and explicit non-goals.
 
 ## Update Rule
 

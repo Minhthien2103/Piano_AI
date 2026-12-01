@@ -1,5 +1,5 @@
 /**
- * Piano AI Studio — Frontend Application Controller
+ * Pianora Studio — Frontend Application Controller
  * Explicit session store guarantees clearing or replacing a score resets all UI views cleanly.
  */
 
@@ -25,12 +25,23 @@ const state = {
   demoClip: null,
   activePanelTab: "chat",
   customPanelWidth: null,
+  marketOpen: false,
+  marketAbort: null,
+  librarySongs: [],
+  marketGenreFilter: "all",
+  marketLevelFilter: "all",
+  marketQuery: "",
+  openingSongId: null,
+  chatBusy: false,
 };
 
 const el = (id) => document.getElementById(id);
 
 const dom = {
   // Topbar
+  btnBrandHome: el("btn-brand-home"),
+  btnOpenMarket: el("btn-open-market"),
+  marketCountBadge: el("market-count-badge"),
   scorePill: el("active-score-pill"),
   scoreName: el("active-score-name"),
   scoreEngine: el("active-score-engine"),
@@ -48,8 +59,27 @@ const dom = {
 
   // Views
   uploadView: el("upload-view"),
+  marketView: el("market-view"),
   studioView: el("studio-view"),
   sidePanel: el("side-panel"),
+
+  // Market Storefront
+  btnBrowseMarket: el("btn-browse-market"),
+  btnCloseMarket: el("btn-close-market"),
+  labelCloseMarket: el("label-close-market"),
+  btnSyncMarket: el("btn-sync-market"),
+  marketSyncStatus: el("market-sync-status"),
+  marketSearchInput: el("market-search-input"),
+  marketGenrePills: el("market-genre-pills"),
+  marketLevelSelect: el("market-level-select"),
+  marketOpenLoading: el("market-open-loading"),
+  marketLoadingText: el("market-loading-text"),
+  marketLoadingPct: el("market-loading-pct"),
+  marketLoadingEta: el("market-loading-eta"),
+  marketProgressFill: el("market-progress-fill"),
+  btnCancelMarketOpen: el("btn-cancel-market-open"),
+  marketError: el("market-error"),
+  marketGrid: el("market-grid"),
 
   // Upload
   dropzone: el("dropzone"),
@@ -528,10 +558,18 @@ async function clearActiveScore({ deleteBackend = true } = {}) {
   dom.btnDownloadXml.classList.add("hidden");
   dom.btnDownloadXml.removeAttribute("href");
 
+  state.marketOpen = false;
+  dom.btnOpenMarket?.classList.remove("active");
+  dom.marketView?.classList.add("hidden");
   dom.studioView.classList.add("hidden");
   dom.studioWarnings.classList.add("hidden");
   dom.studioWarnings.textContent = "";
   dom.uploadView.classList.remove("hidden");
+
+  // Keep AI Tutor available for song recommendations even when no score is loaded
+  dom.chatRagWarning.classList.add("hidden");
+  dom.chatEmptyScore.classList.add("hidden");
+  dom.chatActiveWrap.classList.remove("hidden");
 
   // Reset Practice UI
   cleanupRecordedAudioPlayer({ revokeUrl: true });
@@ -546,8 +584,6 @@ async function clearActiveScore({ deleteBackend = true } = {}) {
   dom.sheetEmptyScore?.classList.remove("hidden");
   dom.sidePanel.classList.remove("sheet-wide");
 
-  dom.chatActiveWrap.classList.add("hidden");
-  dom.chatEmptyScore.classList.remove("hidden");
   resetChatThreadUI();
 
   dom.analysisActiveWrap.classList.add("hidden");
@@ -562,6 +598,40 @@ async function clearActiveScore({ deleteBackend = true } = {}) {
     } catch (_) {}
   }
 }
+
+function goHomeView() {
+  pianoRoll.stop();
+  pianoRoll.stopDemo();
+  state.marketOpen = false;
+  dom.btnOpenMarket?.classList.remove("active");
+  dom.marketView?.classList.add("hidden");
+  dom.studioView?.classList.add("hidden");
+  dom.uploadView?.classList.remove("hidden");
+}
+
+function resumeActiveStudioView() {
+  if (!state.session) {
+    goHomeView();
+    return;
+  }
+  state.marketOpen = false;
+  dom.btnOpenMarket?.classList.remove("active");
+  dom.marketView?.classList.add("hidden");
+  dom.uploadView?.classList.add("hidden");
+  dom.studioView?.classList.remove("hidden");
+  requestAnimationFrame(() => pianoRoll.draw());
+}
+
+dom.btnBrandHome?.addEventListener("click", () => {
+  goHomeView();
+});
+
+dom.scorePill?.addEventListener("click", (e) => {
+  if (e.target.closest?.("#btn-clear-score")) return;
+  if (state.session) {
+    resumeActiveStudioView();
+  }
+});
 
 dom.btnClearScore.addEventListener("click", () => {
   state.queuedFiles = [];
@@ -960,6 +1030,9 @@ function activateScoreSession(payload) {
   dom.btnDownloadXml.classList.remove("hidden");
 
   // Switch Stage view
+  state.marketOpen = false;
+  dom.btnOpenMarket?.classList.remove("active");
+  dom.marketView?.classList.add("hidden");
   dom.uploadView.classList.add("hidden");
   dom.studioView.classList.remove("hidden");
 
@@ -984,7 +1057,7 @@ function activateScoreSession(payload) {
 
   // Piano Roll setup
   const roll = state.session.rollData || { notes: [], tempo_bpm: 120, total_beats: 32 };
-  dom.rollBpm.value = roll.tempo_bpm || 120;
+  syncBpmInput(roll.tempo_bpm || 120);
   dom.rollScrubber.max = Math.max(Number(roll.total_beats) || 16, 4);
   dom.rollScrubber.value = -2;
   requestAnimationFrame(() => pianoRoll.loadScore(roll));
@@ -1095,8 +1168,40 @@ dom.rollScrubber.addEventListener("input", (e) => {
   pianoRoll.seekToBeat(parseFloat(e.target.value));
 });
 
+function syncBpmInput(rawBpm) {
+  const clamped = Math.max(20, Math.min(300, Math.round(Number(rawBpm) || 120)));
+  if (dom.rollBpm) {
+    const stepMod = (((clamped - 20) % 5) + 5) % 5;
+    dom.rollBpm.min = String(20 + stepMod);
+    dom.rollBpm.max = "300";
+    dom.rollBpm.step = "5";
+    dom.rollBpm.value = String(clamped);
+  }
+  return clamped;
+}
+
+dom.rollBpm.addEventListener("input", (e) => {
+  const v = Number(e.target.value);
+  if (Number.isFinite(v) && v >= 20 && v <= 300) {
+    const rounded = Math.round(v);
+    const stepMod = (((rounded - 20) % 5) + 5) % 5;
+    dom.rollBpm.min = String(20 + stepMod);
+    pianoRoll.setBpm(rounded);
+  }
+});
+
 dom.rollBpm.addEventListener("change", (e) => {
-  e.target.value = pianoRoll.setBpm(e.target.value);
+  const actual = pianoRoll.setBpm(e.target.value);
+  syncBpmInput(actual);
+});
+
+dom.rollBpm.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    e.preventDefault();
+    const cur = Math.round(Number(dom.rollBpm.value) || pianoRoll.bpm || 120);
+    const delta = e.key === "ArrowUp" ? 5 : -5;
+    syncBpmInput(pianoRoll.setBpm(cur + delta));
+  }
 });
 
 function syncVolumeUI(vol) {
@@ -1491,12 +1596,72 @@ function resetChatThreadUI() {
   dom.chatSuggestions.classList.remove("hidden");
 }
 
-function appendChatMessage(role, content) {
+const COPY_ICON_SVG = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5.2" y="5.2" width="8.2" height="8.2" rx="1.5" stroke="currentColor" stroke-width="1.35"/><path d="M3.4 10.6H2.9a1.3 1.3 0 0 1-1.3-1.3V2.9a1.3 1.3 0 0 1 1.3-1.3h6.4a1.3 1.3 0 0 1 1.3 1.3v.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`;
+const CHECK_ICON_SVG = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const RETRY_ICON_SVG = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.2 7.9a5.2 5.2 0 1 1-1.4-3.6L13.5 6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.6 2.8v3.3h-3.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+async function copyTextToClipboard(text) {
+  const value = String(text ?? "");
+  if (!value) return false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch (_) {}
+  }
+  const ta = document.createElement("textarea");
+  ta.value = value;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch (_) {}
+  document.body.removeChild(ta);
+  return ok;
+}
+
+function setAssistantNodeState(node, { html = "", rawAnswer = "", showActions = false, canCopy = true, streaming = false } = {}) {
+  const body = node.querySelector(".msg-body");
+  const actions = node.querySelector(".msg-actions");
+  const copyBtn = node.querySelector(".btn-msg-copy");
+  node.classList.toggle("msg-streaming", Boolean(streaming));
+  if (rawAnswer !== undefined) {
+    node.dataset.rawAnswer = rawAnswer;
+  }
+  if (body) {
+    body.innerHTML = html;
+  }
+  if (copyBtn) {
+    copyBtn.classList.toggle("hidden", !canCopy);
+  }
+  if (actions) {
+    actions.classList.toggle("hidden", !showActions);
+  }
+}
+
+function appendChatMessage(role, content, { prompt = "" } = {}) {
   dom.chatSuggestions.classList.add("hidden");
   const div = document.createElement("div");
   div.className = `msg msg-${role}`;
   if (role === "assistant") {
-    div.innerHTML = renderSimpleMarkdown(content);
+    div.dataset.prompt = prompt;
+    div.dataset.rawAnswer = content;
+    div.dataset.historyStart = "-1";
+    div.innerHTML = `
+      <div class="msg-body">${renderSimpleMarkdown(content)}</div>
+      <div class="msg-actions ${content ? "" : "hidden"}">
+        <button type="button" class="msg-action-btn btn-msg-copy ${content ? "" : "hidden"}" title="Sao chép câu trả lời" aria-label="Sao chép câu trả lời">
+          ${COPY_ICON_SVG}
+        </button>
+        <button type="button" class="msg-action-btn btn-msg-retry" title="Gửi lại câu hỏi này" aria-label="Gửi lại câu hỏi này">
+          ${RETRY_ICON_SVG}
+        </button>
+      </div>
+    `;
   } else {
     div.textContent = content;
   }
@@ -1505,15 +1670,38 @@ function appendChatMessage(role, content) {
   return div;
 }
 
-async function sendChatQuestion(questionText) {
+async function sendChatQuestion(questionText, { retryAssistantNode = null } = {}) {
+  if (state.chatBusy) return;
   const q = (questionText || "").trim();
-  if (!q || !state.session) return;
+  if (!q) return;
+  if (!state.librarySongs.length) {
+    ensureLibraryLoaded();
+  }
 
-  dom.chatInput.value = "";
-  appendChatMessage("user", q);
-  const pendingNode = appendChatMessage("assistant", "");
-  pendingNode.classList.add("msg-streaming");
-  pendingNode.innerHTML = `<span class="muted-note">Đang suy nghĩ</span><span class="streaming-cursor"></span>`;
+  let pendingNode = retryAssistantNode;
+  let histIdx = -1;
+  let historyForReq = state.chatHistory;
+
+  if (pendingNode) {
+    histIdx = Number(pendingNode.dataset.historyStart ?? -1);
+    if (Number.isInteger(histIdx) && histIdx >= 0 && histIdx < state.chatHistory.length) {
+      historyForReq = state.chatHistory.slice(0, histIdx);
+    }
+    pendingNode.dataset.prompt = q;
+  } else {
+    dom.chatInput.value = "";
+    appendChatMessage("user", q);
+    pendingNode = appendChatMessage("assistant", "", { prompt: q });
+  }
+
+  setAssistantNodeState(pendingNode, {
+    html: `<span class="muted-note">Đang suy nghĩ</span><span class="streaming-cursor"></span>`,
+    rawAnswer: "",
+    showActions: false,
+    canCopy: false,
+    streaming: true,
+  });
+  state.chatBusy = true;
   dom.btnSendChat.disabled = true;
 
   let fullAnswer = "";
@@ -1526,9 +1714,9 @@ async function sendChatQuestion(questionText) {
         Accept: "application/x-ndjson",
       },
       body: JSON.stringify({
-        session_id: state.session.sessionId,
+        session_id: state.session?.sessionId || "",
         message: q,
-        history: state.chatHistory,
+        history: historyForReq,
       }),
     });
 
@@ -1554,8 +1742,13 @@ async function sendChatQuestion(questionText) {
         const evt = JSON.parse(trimmed);
         if (evt.type === "token" && evt.delta) {
           fullAnswer += evt.delta;
-          pendingNode.innerHTML =
-            renderSimpleMarkdown(fullAnswer) + `<span class="streaming-cursor"></span>`;
+          setAssistantNodeState(pendingNode, {
+            html: renderSimpleMarkdown(fullAnswer) + `<span class="streaming-cursor"></span>`,
+            rawAnswer: fullAnswer,
+            showActions: false,
+            canCopy: false,
+            streaming: true,
+          });
           dom.chatMessages.scrollTop = dom.chatMessages.scrollHeight;
         } else if (evt.type === "error") {
           throw new Error(evt.detail || "Không thể kết nối tới Gia sư AI.");
@@ -1565,22 +1758,39 @@ async function sendChatQuestion(questionText) {
       }
     }
 
-    pendingNode.classList.remove("msg-streaming");
-    pendingNode.innerHTML = renderSimpleMarkdown(fullAnswer || "(Không có phản hồi)");
-    state.chatHistory.push(
-      { role: "user", content: q },
-      { role: "assistant", content: fullAnswer }
-    );
-  } catch (err) {
-    pendingNode.classList.remove("msg-streaming");
-    if (fullAnswer) {
-      pendingNode.innerHTML =
-        renderSimpleMarkdown(fullAnswer) +
-        `<p class="muted-note">(${escapeHtml(err.message || "Luồng phản hồi bị gián đoạn")})</p>`;
+    const cleanAnswer = fullAnswer || "(Không có phản hồi)";
+    setAssistantNodeState(pendingNode, {
+      html: renderSimpleMarkdown(cleanAnswer),
+      rawAnswer: fullAnswer,
+      showActions: true,
+      canCopy: Boolean(fullAnswer.trim()),
+      streaming: false,
+    });
+
+    if (Number.isInteger(histIdx) && histIdx >= 0 && histIdx + 1 < state.chatHistory.length) {
+      state.chatHistory[histIdx] = { role: "user", content: q };
+      state.chatHistory[histIdx + 1] = { role: "assistant", content: fullAnswer };
     } else {
-      pendingNode.textContent = err.message || "Không thể kết nối tới Gia sư AI.";
+      pendingNode.dataset.historyStart = String(state.chatHistory.length);
+      state.chatHistory.push(
+        { role: "user", content: q },
+        { role: "assistant", content: fullAnswer }
+      );
     }
+  } catch (err) {
+    const errText = err.message || "Không thể kết nối tới Gia sư AI.";
+    const errHtml = fullAnswer
+      ? renderSimpleMarkdown(fullAnswer) + `<p class="msg-error-text">(${escapeHtml(errText)})</p>`
+      : `<p class="msg-error-text">${escapeHtml(errText)}</p>`;
+    setAssistantNodeState(pendingNode, {
+      html: errHtml,
+      rawAnswer: fullAnswer,
+      showActions: true,
+      canCopy: Boolean(fullAnswer.trim()),
+      streaming: false,
+    });
   } finally {
+    state.chatBusy = false;
     dom.btnSendChat.disabled = false;
     dom.chatMessages.scrollTop = dom.chatMessages.scrollHeight;
   }
@@ -1603,9 +1813,362 @@ dom.chatSuggestions.querySelectorAll(".suggestion-chip").forEach((chip) => {
 });
 
 dom.btnClearChat.addEventListener("click", () => {
+  if (state.chatBusy) return;
   state.chatHistory = [];
   resetChatThreadUI();
 });
+
+dom.chatMessages.addEventListener("click", async (e) => {
+  const pill = e.target.closest?.(".chat-song-pill");
+  if (pill?.dataset?.openSong) {
+    openSongFromLibrary(pill.dataset.openSong);
+    return;
+  }
+
+  const copyBtn = e.target.closest?.(".btn-msg-copy");
+  if (copyBtn) {
+    const msgEl = copyBtn.closest(".msg-assistant");
+    const raw = msgEl?.dataset?.rawAnswer || msgEl?.querySelector(".msg-body")?.innerText || "";
+    const ok = await copyTextToClipboard(raw);
+    if (ok) {
+      copyBtn.classList.add("copied");
+      copyBtn.innerHTML = `${CHECK_ICON_SVG}<span>Đã chép</span>`;
+      setTimeout(() => {
+        copyBtn.classList.remove("copied");
+        copyBtn.innerHTML = COPY_ICON_SVG;
+      }, 1500);
+    }
+    return;
+  }
+
+  const retryBtn = e.target.closest?.(".btn-msg-retry");
+  if (retryBtn) {
+    const msgEl = retryBtn.closest(".msg-assistant");
+    const prompt = msgEl?.dataset?.prompt || "";
+    if (prompt && msgEl) {
+      sendChatQuestion(prompt, { retryAssistantNode: msgEl });
+    }
+  }
+});
+
+/* --------------------------------------------------------------------------
+   Song Library Market (Storefront Window + Benchmark Sync)
+   -------------------------------------------------------------------------- */
+async function ensureLibraryLoaded({ forceSync = false } = {}) {
+  try {
+    const url = forceSync ? "/api/library/sync" : "/api/library";
+    const res = await fetch(url, { method: forceSync ? "POST" : "GET" });
+    if (!res.ok) throw new Error(`Không tải được kho nhạc (${res.status})`);
+    const data = await res.json();
+    state.librarySongs = Array.isArray(data.songs) ? data.songs : [];
+    if (dom.marketCountBadge) {
+      dom.marketCountBadge.textContent = String(state.librarySongs.length);
+    }
+    if (state.marketOpen) {
+      renderMarketGrid();
+    }
+    return data;
+  } catch (err) {
+    if (dom.marketError && state.marketOpen) {
+      dom.marketError.textContent = err.message || "Không thể tải danh sách Kho bản nhạc.";
+      dom.marketError.classList.remove("hidden");
+    }
+    return { songs: [], total: 0, added: 0 };
+  }
+}
+
+function openMarketView() {
+  pianoRoll.stop();
+  state.marketOpen = true;
+  dom.btnOpenMarket?.classList.add("active");
+  if (dom.labelCloseMarket) {
+    dom.labelCloseMarket.textContent = state.session ? "Quay lại Piano Roll" : "Quay lại";
+  }
+  dom.uploadView.classList.add("hidden");
+  dom.studioView.classList.add("hidden");
+  dom.marketError?.classList.add("hidden");
+  dom.marketView?.classList.remove("hidden");
+
+  if (!state.librarySongs.length) {
+    if (dom.marketGrid) {
+      dom.marketGrid.innerHTML = `<div class="market-empty">Đang tải Kho bản nhạc...</div>`;
+    }
+    ensureLibraryLoaded();
+  } else {
+    renderMarketGrid();
+  }
+}
+
+function closeMarketView() {
+  state.marketOpen = false;
+  dom.btnOpenMarket?.classList.remove("active");
+  dom.marketView?.classList.add("hidden");
+  if (state.session) {
+    dom.studioView.classList.remove("hidden");
+    requestAnimationFrame(() => pianoRoll.draw());
+  } else {
+    dom.uploadView.classList.remove("hidden");
+  }
+}
+
+function renderMarketGrid() {
+  if (!dom.marketGrid) return;
+  const q = (state.marketQuery || "").trim().toLowerCase();
+  const genreFilter = state.marketGenreFilter || "all";
+  const levelFilter = state.marketLevelFilter || "all";
+
+  const filtered = state.librarySongs.filter((s) => {
+    if (genreFilter !== "all" && !String(s.genre || "").toLowerCase().includes(genreFilter.toLowerCase())) {
+      return false;
+    }
+    if (levelFilter !== "all" && s.level !== levelFilter) {
+      return false;
+    }
+    if (!q) return true;
+    const hay = [
+      s.title,
+      s.artist,
+      s.genre,
+      s.key,
+      s.time_signature,
+      s.lh_style,
+      s.mood,
+      s.song_id,
+    ]
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+
+  if (!filtered.length) {
+    dom.marketGrid.innerHTML = `<div class="market-empty">Không tìm thấy bản nhạc nào khớp bộ lọc hiện tại.</div>`;
+    return;
+  }
+
+  dom.marketGrid.innerHTML = filtered
+    .map((s) => {
+      const lvlClass =
+        s.level === "Cơ bản"
+          ? "market-level-easy"
+          : s.level === "Trung bình"
+            ? "market-level-mid"
+            : "market-level-hard";
+      const opening = state.openingSongId === s.song_id;
+      const ctaLabel = opening
+        ? `<span class="spinner spinner-xs"></span><span>Đang mở bài...</span>`
+        : "▶ Tập ngay";
+      const thumbUrl = `/api/library/${encodeURIComponent(s.song_id)}/thumbnail`;
+      return `
+        <article class="market-card ${opening ? "is-opening" : ""}" data-song-id="${escapeHtml(s.song_id)}" tabindex="0">
+          <div class="market-card-cover">
+            <span class="market-level-pill ${lvlClass}">${escapeHtml(s.level || "Trung bình")} · ${escapeHtml(String(s.difficulty ?? ""))}</span>
+            <img src="${thumbUrl}" alt="${escapeHtml(s.title)}" loading="lazy" />
+            <div class="market-card-hover">
+              <button type="button" class="market-play-cta" data-play-song="${escapeHtml(s.song_id)}">
+                ${ctaLabel}
+              </button>
+            </div>
+          </div>
+          <div class="market-card-body">
+            <span class="market-card-genre">${escapeHtml(s.genre || "Piano")}</span>
+            <h3 class="market-card-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</h3>
+            <div class="market-card-artist">${escapeHtml(s.artist || "")}</div>
+            <div class="market-card-specs">
+              <span class="market-spec-tag tabular">${escapeHtml(s.key || "C")} · ${escapeHtml(s.time_signature || "4/4")}</span>
+              <span class="market-spec-tag">${escapeHtml(s.lh_style_short || "Arpeggio")}</span>
+            </div>
+          </div>
+        </article>`;
+    })
+    .join("");
+}
+
+dom.btnCancelMarketOpen?.addEventListener("click", () => {
+  if (state.marketAbort) {
+    state.marketAbort.abort();
+    state.marketAbort = null;
+  }
+});
+
+async function openSongFromLibrary(songId) {
+  if (!songId || state.openingSongId) return;
+  const songMeta = state.librarySongs.find((s) => s.song_id === songId);
+  const songTitle = songMeta?.title || songId;
+
+  state.openingSongId = songId;
+  dom.marketError?.classList.add("hidden");
+  if (state.marketOpen) renderMarketGrid();
+
+  const controller = new AbortController();
+  state.marketAbort = controller;
+
+  let pct = 10;
+  const startedAt = performance.now();
+  let estEndAt = startedAt + 4200;
+
+  const setMarketProgress = (nextPct, msg) => {
+    pct = Math.max(pct, Math.min(100, Math.round(nextPct)));
+    if (dom.marketProgressFill) dom.marketProgressFill.style.width = `${pct}%`;
+    if (dom.marketLoadingPct) dom.marketLoadingPct.textContent = `${pct}%`;
+    if (msg && dom.marketLoadingText) dom.marketLoadingText.textContent = msg;
+  };
+
+  const updateMarketEta = () => {
+    if (!dom.marketLoadingEta) return;
+    const remSec = Math.max(1, (estEndAt - performance.now()) / 1000);
+    dom.marketLoadingEta.textContent = formatEtaLabel(remSec);
+  };
+
+  if (dom.marketOpenLoading) {
+    setMarketProgress(10, `Đang mở ${songTitle}...`);
+    updateMarketEta();
+    dom.marketOpenLoading.classList.remove("hidden");
+  }
+
+  const etaTicker = setInterval(() => {
+    updateMarketEta();
+  }, 400);
+
+  const prevId = state.session?.sessionId || "";
+  try {
+    const res = await fetch(`/api/library/${encodeURIComponent(songId)}/open`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/x-ndjson",
+      },
+      body: JSON.stringify({ previous_session_id: prevId }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `Không thể mở bài nhạc (${res.status})`);
+    }
+
+    let finalPayload = null;
+    const ctype = (res.headers.get("content-type") || "").toLowerCase();
+    if (ctype.includes("application/x-ndjson") && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const rawLine of lines) {
+          const trimmed = rawLine.trim();
+          if (!trimmed) continue;
+          const evt = JSON.parse(trimmed);
+          if (evt.type === "progress") {
+            const p = Number(evt.percent) || pct;
+            setMarketProgress(Math.min(98, p), evt.message);
+            const elapsedMs = Math.max(200, performance.now() - startedAt);
+            if (p > 12 && p < 98) {
+              const projectedTotalMs = elapsedMs / (p / 100);
+              estEndAt = startedAt + Math.max(projectedTotalMs, elapsedMs + 600);
+            }
+            updateMarketEta();
+          } else if (evt.type === "error") {
+            throw new Error(evt.detail || "Không thể mở bài nhạc.");
+          } else if (evt.type === "result") {
+            finalPayload = evt.data;
+          }
+        }
+      }
+    } else {
+      finalPayload = await res.json();
+    }
+
+    if (!finalPayload) {
+      throw new Error("Không nhận được dữ liệu bản nhạc từ máy chủ.");
+    }
+
+    setMarketProgress(100, "Hoàn tất!");
+    if (dom.marketLoadingEta) dom.marketLoadingEta.textContent = "About 0s left";
+    await clearActiveScore({ deleteBackend: false });
+    activateScoreSession(finalPayload);
+  } catch (err) {
+    if (err.name !== "AbortError") {
+      if (dom.marketError && state.marketOpen) {
+        dom.marketError.textContent = err.message || "Không thể mở bản nhạc đã chọn.";
+        dom.marketError.classList.remove("hidden");
+      } else {
+        showUploadError(err.message || "Không thể mở bản nhạc từ kho.");
+      }
+    }
+  } finally {
+    clearInterval(etaTicker);
+    state.marketAbort = null;
+    state.openingSongId = null;
+    dom.marketOpenLoading?.classList.add("hidden");
+    if (state.marketOpen) renderMarketGrid();
+  }
+}
+
+dom.btnOpenMarket?.addEventListener("click", () => {
+  if (state.marketOpen) {
+    closeMarketView();
+  } else {
+    openMarketView();
+  }
+});
+
+dom.btnBrowseMarket?.addEventListener("click", () => openMarketView());
+dom.btnCloseMarket?.addEventListener("click", () => closeMarketView());
+
+dom.marketSearchInput?.addEventListener("input", (e) => {
+  state.marketQuery = e.target.value || "";
+  renderMarketGrid();
+});
+
+dom.marketGenrePills?.querySelectorAll(".market-pill").forEach((pill) => {
+  pill.addEventListener("click", () => {
+    state.marketGenreFilter = pill.dataset.genre || "all";
+    dom.marketGenrePills.querySelectorAll(".market-pill").forEach((p) => {
+      p.classList.toggle("active", p === pill);
+    });
+    renderMarketGrid();
+  });
+});
+
+dom.marketLevelSelect?.addEventListener("change", (e) => {
+  state.marketLevelFilter = e.target.value || "all";
+  renderMarketGrid();
+});
+
+dom.marketGrid?.addEventListener("click", (e) => {
+  const card = e.target.closest?.(".market-card");
+  if (card?.dataset?.songId) {
+    openSongFromLibrary(card.dataset.songId);
+  }
+});
+
+dom.btnSyncMarket?.addEventListener("click", async () => {
+  if (!dom.btnSyncMarket) return;
+  dom.btnSyncMarket.disabled = true;
+  if (dom.marketSyncStatus) {
+    dom.marketSyncStatus.textContent = "Đang quét thư mục benchmark...";
+    dom.marketSyncStatus.classList.remove("hidden");
+  }
+  const data = await ensureLibraryLoaded({ forceSync: true });
+  dom.btnSyncMarket.disabled = false;
+  if (dom.marketSyncStatus) {
+    const added = Number(data.added || 0);
+    dom.marketSyncStatus.textContent =
+      added > 0
+        ? `Đã thêm ${added} bài mới (Tổng ${data.total} bài)`
+        : `Kho đã đồng bộ (${data.total || state.librarySongs.length} bài)`;
+    setTimeout(() => dom.marketSyncStatus?.classList.add("hidden"), 4500);
+  }
+});
+
+// Preload library catalog count & song titles silently at startup
+ensureLibraryLoaded();
 
 /* --------------------------------------------------------------------------
    Pipeline Models Modal
@@ -1653,7 +2216,19 @@ function escapeHtml(str) {
 }
 
 function renderSimpleMarkdown(text) {
-  const lines = escapeHtml(text).split(/\r?\n/);
+  const rawStr = String(text ?? "");
+  const citedIds = new Set();
+
+  const formatInline = (escapedLine) =>
+    escapedLine
+      .replace(/\[\[song:([a-zA-Z0-9_-]+)\|([^\]]+)\]\]/g, (_, sid, label) => {
+        citedIds.add(sid);
+        return `<button type="button" class="chat-song-pill" data-open-song="${sid}">▶ Tập ngay: ${label}</button>`;
+      })
+      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+
+  const lines = escapeHtml(rawStr).split(/\r?\n/);
   const html = [];
   let listTag = null;
 
@@ -1665,9 +2240,7 @@ function renderSimpleMarkdown(text) {
   };
 
   for (const raw of lines) {
-    const line = raw
-      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-      .replace(/`([^`]+)`/g, "<code>$1</code>");
+    const line = formatInline(raw);
 
     if (/^\s*#{1,4}\s+/.test(line)) {
       closeList();
@@ -1694,5 +2267,26 @@ function renderSimpleMarkdown(text) {
     }
   }
   closeList();
+
+  // Auto-surface clickable "Tập ngay" pills if the LLM mentioned library song titles in plain text
+  if (state.librarySongs.length) {
+    const lowerText = rawStr.toLowerCase();
+    const autoPills = [];
+    for (const s of state.librarySongs) {
+      if (citedIds.has(s.song_id)) continue;
+      const tLow = String(s.title || "").toLowerCase();
+      if (tLow.length >= 4 && lowerText.includes(tLow)) {
+        citedIds.add(s.song_id);
+        autoPills.push(
+          `<button type="button" class="chat-song-pill" data-open-song="${escapeHtml(s.song_id)}">▶ Tập ngay: ${escapeHtml(s.title)}</button>`
+        );
+      }
+      if (autoPills.length >= 5) break;
+    }
+    if (autoPills.length) {
+      html.push(`<div class="chat-song-actions">${autoPills.join("")}</div>`);
+    }
+  }
+
   return html.join("");
 }

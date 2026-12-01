@@ -30,7 +30,7 @@ Harness has no task database or orchestration lifecycle. Use repository plans
 and behavior-level proof; do not create parallel control-plane state.
 <!-- HARNESS:END -->
 
-## Piano AI — Repository Context
+## Pianora — Repository Context
 
 - **Navigation Map:** Start at `docs/README.md` for architecture, product docs, model registry (`docs/models.md`), decisions, and active plans.
 - **Operations & Environments:** Read `docs/runbook.md` before running commands. This Windows workspace uses two separate Conda environments (`project` for the FastAPI web app, RAG, and audio; `oemer_env` isolated for Oemer ONNX/CuDNN inference) plus local binaries (`Audiveris`, `Ollama`). Do not merge `oemer_env` packages into `project`.
