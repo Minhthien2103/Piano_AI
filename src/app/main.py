@@ -17,7 +17,8 @@ import threading
 import uuid
 from typing import Any, Callable
 
-# Forcefully remove legacy keras flag if lingering in environment
+# Prevent HuggingFace transformers from pulling TensorFlow / mutating TF_USE_LEGACY_KERAS="1"
+os.environ.setdefault("USE_TF", "0")
 os.environ.pop("TF_USE_LEGACY_KERAS", None)
 
 # Ensure project root is importable regardless of working directory
@@ -420,8 +421,18 @@ def _evaluate_practice_sync(
     session: ScoreSession,
     audio_part: UploadedPart,
     target_measure_raw: str,
+    target_hand: str = "both",
 ) -> dict[str, Any]:
-    from src.audio.score_follower import ScoreFollower
+    from src.audio.score_follower import ScoreFollower, filter_score_notes_by_hand
+
+    hand = (target_hand or "both").strip().lower()
+    if hand not in ("both", "rh", "lh"):
+        hand = "both"
+
+    roll_data = session.roll_data
+    hand_notes = filter_score_notes_by_hand(roll_data.get("notes", []), hand=hand)
+    if not hand_notes:
+        raise ValueError("Bản nhạc hiện tại không có nốt nào thuộc phần tay đã chọn.")
 
     ext = os.path.splitext(audio_part.filename)[1].lower() or ".wav"
     with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp_in:
@@ -436,6 +447,7 @@ def _evaluate_practice_sync(
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_out:
                 tmp_wav_path = tmp_out.name
             from pydub import AudioSegment
+
             audio_seg = AudioSegment.from_file(tmp_in_path)
             audio_seg.export(tmp_wav_path, format="wav")
             analysis_wav_path = tmp_wav_path
@@ -448,48 +460,60 @@ def _evaluate_practice_sync(
         if tmp_wav_path and os.path.exists(tmp_wav_path):
             os.remove(tmp_wav_path)
 
-    roll_data = session.roll_data
+    follower = ScoreFollower()
     auto_detected = True
+    measure_start = 1
+    measure_end = 1
+    alignment_similarity = 0.0
+    matched = False
+
     if target_measure_raw and target_measure_raw != "auto":
         try:
-            target_measure = int(target_measure_raw)
+            measure_start = int(target_measure_raw)
+            measure_end = measure_start
             auto_detected = False
         except ValueError:
-            target_measure = ScoreFollower().find_target_measure(detected, roll_data)
+            region = follower.find_target_region(detected, roll_data, hand=hand)
+            measure_start = int(region["measure_start"])
+            measure_end = int(region["measure_end"])
+            alignment_similarity = float(region["similarity"])
+            matched = bool(region["matched"])
     else:
-        target_measure = ScoreFollower().find_target_measure(detected, roll_data)
+        region = follower.find_target_region(detected, roll_data, hand=hand)
+        measure_start = int(region["measure_start"])
+        measure_end = int(region["measure_end"])
+        alignment_similarity = float(region["similarity"])
+        matched = bool(region["matched"])
 
-    # Build MIDI -> score spelling lookup for this measure
-    measure_notes = [n for n in roll_data.get("notes", []) if n["measure"] == target_measure]
+    region_notes = [n for n in hand_notes if measure_start <= int(n["measure"]) <= measure_end]
     midi_spelling: dict[int, str] = {}
-    for n in measure_notes:
+    for n in region_notes:
         m_val = int(n["midi"])
         if m_val not in midi_spelling:
             midi_spelling[m_val] = format_music21_note_display(n.get("note", ""), m_val)
 
-    expected_midis = set(midi_spelling.keys())
-    detected_midis = {int(d["midi"]) for d in detected}
+    grade_res = follower.grade_region(detected, region_notes, midi_spelling=midi_spelling)
+    seq_acc = float(grade_res["sequence_accuracy"])
+    if not auto_detected:
+        alignment_similarity = seq_acc
+        matched = bool(detected and seq_acc >= 0.35)
 
-    correct_midis = sorted(expected_midis & detected_midis)
-    missing_midis = sorted(expected_midis - detected_midis)
-    extra_midis = sorted(detected_midis - expected_midis)
-
-    def _fmt_list(midis: list[int]) -> list[dict[str, Any]]:
-        return [
-            {"midi": m, "note": midi_spelling.get(m, midi_to_ascii_note(m))}
-            for m in midis
-        ]
-
-    measure_start_beat = min((float(n["start_beat"]) for n in measure_notes), default=0.0)
+    measure_start_beat = min((float(n["start_beat"]) for n in region_notes), default=0.0)
 
     return {
-        "target_measure": target_measure,
+        "target_measure": measure_start,
+        "measure_start": measure_start,
+        "measure_end": measure_end,
+        "target_hand": hand,
         "auto_detected": auto_detected,
+        "matched": matched,
+        "alignment_similarity": alignment_similarity,
+        "sequence_accuracy": seq_acc,
         "measure_start_beat": measure_start_beat,
         "detected_count": len(detected),
-        "correct": _fmt_list(correct_midis),
-        "missing": _fmt_list(missing_midis),
-        "extra": _fmt_list(extra_midis),
+        "correct": grade_res["correct_events"],
+        "missing": grade_res["missing_events"],
+        "extra": grade_res["extra_events"],
         "events": [
             {
                 "midi": int(d["midi"]),
@@ -786,8 +810,15 @@ async def evaluate_practice(request: Request):
         raise HTTPException(status_code=400, detail="No audio recording provided.")
 
     target_measure = fields.get("target_measure", "auto").strip()
+    target_hand = fields.get("target_hand", "both").strip().lower()
     try:
-        result = await run_in_threadpool(_evaluate_practice_sync, session, audio_list[0], target_measure)
+        result = await run_in_threadpool(
+            _evaluate_practice_sync,
+            session,
+            audio_list[0],
+            target_measure,
+            target_hand,
+        )
         return result
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Audio evaluation failed: {e}")

@@ -1,3 +1,5 @@
+import importlib.util
+import os
 from typing import Any
 
 try:
@@ -53,12 +55,16 @@ class DocumentEmbedder:
         model_name: str = EMBEDDING_MODEL_NAME,
         device: str = EMBEDDING_DEVICE,
     ):
+        # Keep sentence-transformers on PyTorch so transformers>=4.38 never sets TF_USE_LEGACY_KERAS="1"
+        os.environ.setdefault("USE_TF", "0")
         from langchain_community.embeddings import HuggingFaceEmbeddings
 
         self.model_name = model_name
         self.device = (device or "cpu").strip().lower()
         kwargs = {"model_kwargs": {"device": self.device}} if self.device in ("cpu", "cuda") else {}
         base = HuggingFaceEmbeddings(model_name=self.model_name, **kwargs)
+        if importlib.util.find_spec("tf_keras") is None:
+            os.environ.pop("TF_USE_LEGACY_KERAS", None)
         self.embeddings = build_embedding_adapter(base, self.model_name)
 
     def embed_documents(

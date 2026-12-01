@@ -13,6 +13,8 @@ const WHITE_IDX = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
 const IS_BLACK = [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0];
 
 const SOUND_STORAGE_KEY = "piano_ai_sound";
+const VOLUME_STORAGE_KEY = "piano_ai_volume";
+const DEFAULT_VOLUME = 85;
 export const DEFAULT_SOUND_PRESET = "splendid_grand";
 export const SOUND_PRESETS = {
   splendid_grand: { key: "splendid_grand", label: "Splendid Grand" },
@@ -52,6 +54,19 @@ function readStoredSoundPreset() {
   return DEFAULT_SOUND_PRESET;
 }
 
+function readStoredVolume() {
+  try {
+    const raw = globalThis.localStorage?.getItem?.(VOLUME_STORAGE_KEY);
+    if (raw !== null && raw !== undefined && raw !== "") {
+      const num = Number(raw);
+      if (Number.isFinite(num)) {
+        return Math.min(Math.max(Math.round(num), 0), 100);
+      }
+    }
+  } catch (_) {}
+  return DEFAULT_VOLUME;
+}
+
 export class PianoRollController {
   constructor({ rollCanvas, keyCanvas, onPositionChange, onPlayStateChange, onDemoStateChange, smplrLoader }) {
     this.rollCanvas = rollCanvas;
@@ -79,7 +94,9 @@ export class PianoRollController {
     this.practiceHighlight = null; // { correct: Set, missing: Set, extra: Set }
 
     this.soundPreset = readStoredSoundPreset();
+    this.volume = readStoredVolume();
     this.audioCtx = null;
+    this._masterGain = null;
     this._instrumentPromises = new Map();
     this._resolvedInstruments = new Map();
     this._activeInstrument = null;
@@ -111,6 +128,15 @@ export class PianoRollController {
         }
       }
     }
+    if (this.audioCtx && !this._masterGain && typeof this.audioCtx.createGain === "function") {
+      try {
+        this._masterGain = this.audioCtx.createGain();
+        this._masterGain.gain.value = this.volume === 0 ? 0 : this.volume / DEFAULT_VOLUME;
+        this._masterGain.connect(this.audioCtx.destination);
+      } catch (_) {
+        this._masterGain = null;
+      }
+    }
     if (this.audioCtx && this.audioCtx.state === "suspended") {
       this.audioCtx.resume().catch(() => {});
     }
@@ -120,21 +146,43 @@ export class PianoRollController {
     return this.audioCtx;
   }
 
+  _applyVolumeToOutputs() {
+    if (this._masterGain?.gain) {
+      this._masterGain.gain.value = this.volume === 0 ? 0 : this.volume / DEFAULT_VOLUME;
+    } else {
+      for (const inst of this._resolvedInstruments.values()) {
+        if (inst?.output && "volume" in inst.output) {
+          inst.output.volume = Math.round((this.volume / 100) * 120);
+        }
+      }
+    }
+    if (this.sampler?.volume) {
+      this.sampler.volume.value =
+        this.volume <= 0 ? -Infinity : 20 * Math.log10(this.volume / DEFAULT_VOLUME) - 3;
+    }
+  }
+
   _buildSmplrSpec(smplr, ctx, presetKey) {
+    const dest = this._masterGain || ctx.destination;
     if (presetKey === "bright_acoustic_piano") {
       return createSmplrInstrument(smplr.Soundfont, ctx, {
         instrument: "bright_acoustic_piano",
         kit: "MusyngKite",
         volume: 105,
+        destination: dest,
       });
     }
     if (presetKey === "electric_piano") {
       return createSmplrInstrument(smplr.ElectricPiano, ctx, {
         instrument: "CP80",
         volume: 100,
+        destination: dest,
       });
     }
-    return createSmplrInstrument(smplr.SplendidGrandPiano, ctx, { volume: 100 });
+    return createSmplrInstrument(smplr.SplendidGrandPiano, ctx, {
+      volume: 100,
+      destination: dest,
+    });
   }
 
   async _loadSmplrInstrument(presetKey) {
@@ -155,6 +203,7 @@ export class PianoRollController {
           const ready = inst?.ready || inst?.load;
           if (ready) await ready;
           this._resolvedInstruments.set(presetKey, inst);
+          this._applyVolumeToOutputs();
           return inst;
         } catch (_) {
           this._instrumentPromises.delete(presetKey);
@@ -190,7 +239,7 @@ export class PianoRollController {
           this.samplerReady = true;
         },
       }).connect(reverb);
-      this.sampler.volume.value = -3;
+      this._applyVolumeToOutputs();
     } catch (_) {
       this.sampler = null;
     }
@@ -526,6 +575,17 @@ export class PianoRollController {
     if (this.playing) {
       this._scheduleAudioFromCurrentBeat();
     }
+    return val;
+  }
+
+  setVolume(newVolume) {
+    const parsed = Number(newVolume);
+    const val = Number.isFinite(parsed) ? Math.min(Math.max(Math.round(parsed), 0), 100) : DEFAULT_VOLUME;
+    this.volume = val;
+    try {
+      globalThis.localStorage?.setItem?.(VOLUME_STORAGE_KEY, String(val));
+    } catch (_) {}
+    this._applyVolumeToOutputs();
     return val;
   }
 

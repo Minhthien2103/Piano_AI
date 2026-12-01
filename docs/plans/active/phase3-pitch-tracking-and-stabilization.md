@@ -41,8 +41,9 @@ Out of scope:
 - [x] Fix multi-page OMR measure renumbering (lossless pure-XML merger `mxml_merge.py`), `DifficultyScorer._note_density` multi-part aggregation, `setup_oemer.bat` syntax, and add unit tests in `tests/`.
 - [x] Phase 1 Upgrade: Flatten polyphonic `<voice>` streams in `MusicXMLParser`, unify RH/LH measure chunks with rhythmic durations and Global Score Summary, add Hybrid Measure+Semantic retrieval, switch embeddings to `intfloat/multilingual-e5-small`, and add live token streaming for Ollama chat.
 - [x] Phase 2 Upgrade (Steps 2.1–2.5): Multi-metric OMR benchmark with DP measure alignment & Global Bag F1 (`src/omr/compare_omr.py`), soft Audiveris image preprocessing (`src/omr/preprocessor.py`), MusicXML post-processing with opening G-clef guard (`src/omr/postprocessor.py`), Transformer CUDA GPU OMR (`src/omr/homr_runner.py`, default in UI via Gemini-style model picker + live ETA countdown), and removal of deprecated slow Oemer runner.
-- [ ] Verify `pip install -r requirements.txt` inside `project` Conda env and run end-to-end score upload + audio practice check + Ollama chat.
-- [ ] Milestone 2 (Remaining): Upgrade polyphonic `ScoreFollower` on `data/audio/demo/`.
+- [x] UI Hand Colors & Multi-Voice Synth: Preserve LH purple across falling bars and keyboard keys (`src/ui/js/piano_roll.js`), add header sound dropdown (`SplendidGrandPiano`, `bright_acoustic_piano`, `ElectricPiano` CP80) with live 2-system *Cause I Love You* GT demo (`/api/demo/piano-sample`).
+- [x] Phase 3 Stage 1 (Pitch Cleanup + Polyphonic Score Alignment): Sustained buffer-split merge & harmonic overtone filter (`src/audio/pitch_tracker.py`), 1–4 measure sliding onset-cluster DTW with `<60ms` fast-run tolerance & rejection threshold (`src/audio/score_follower.py`), ordered event grading + RH/LH/Both Gemini-style practice dropdown & dry non-pedal tip (`src/app/main.py`, `src/ui/`), and automated audio benchmark (`src/audio/benchmark_audio.py`, `tests/test_phase3_audio.py`).
+- [ ] Verify `pip install -r requirements.txt` inside `project` Conda env and benchmark `data/audio/demo/Haru_haru*` + fresh real-piano clips end-to-end (`python src/audio/benchmark_audio.py --live-wav --demo-haru`).
 
 ## Decisions
 
@@ -55,4 +56,4 @@ Out of scope:
 
 ## Result
 
-Milestone 1 complete; ready for Milestone 2 model & algorithm refinements.
+Phase 1 (Hybrid RAG), Phase 2 (HOMR GPU + Preprocessor/Postprocessor + 12-song Benchmark), UI Multi-Voice Synth (`smplr`), and Phase 3 Stage 1 (Pitch Cleanup + Polyphonic 1–4 Measure ScoreFollower + Hand Selector) are implemented and unit-tested; ready for Stage 2 (Built-in Score Library + Library-Aware Tutor Suggestions).

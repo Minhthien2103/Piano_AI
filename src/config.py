@@ -109,18 +109,18 @@ def get_pipeline_models_metadata() -> list[dict]:
         {
             "stage": "Pitch Tracking",
             "name": "Spotify basic-pitch (ICASSP 2022)",
-            "kind": "Polyphonic Neural AMT",
+            "kind": "Polyphonic Neural AMT + Cleanup",
             "runtime": f"onset={PITCH_ONSET_THRESHOLD}, frame={PITCH_FRAME_THRESHOLD}, min={PITCH_MIN_NOTE_LEN_MS}ms",
             "module": "src/audio/pitch_tracker.py",
-            "notes": "Outputs MIDI pitches, confidence, and timestamps.",
+            "notes": "Merges split sustained notes (<=45ms gap) & filters weak harmonic overtones.",
         },
         {
             "stage": "Score Alignment",
-            "name": "Dynamic Time Warping (librosa.sequence.dtw)",
+            "name": "Polyphonic Cluster DTW (librosa.sequence.dtw)",
             "kind": "Iterative Sequence Alignment",
             "runtime": "NumPy / Librosa",
             "module": "src/audio/score_follower.py",
-            "notes": "Matches played MIDI sequence to best measure; graded by integer MIDI.",
+            "notes": "Aligns 1–4 measure excerpts with 55ms chord grouping, hand filter, & fast-run tolerance.",
         },
         {
             "stage": "Piano Synth (Browser)",

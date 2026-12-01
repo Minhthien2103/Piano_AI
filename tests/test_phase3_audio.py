@@ -1,0 +1,211 @@
+import os
+import unittest
+from unittest.mock import patch
+
+from src.app.main import ScoreSession, UploadedPart, _evaluate_practice_sync
+from src.audio.benchmark_audio import run_audio_benchmark
+from src.audio.pitch_tracker import PitchTracker, clean_detected_notes
+from src.audio.score_follower import ScoreFollower
+
+
+class TestPhase3AudioPractice(unittest.TestCase):
+    def test_clean_detected_notes_merges_sustain_splits_but_keeps_real_repeats(self):
+        events = [
+            # Simulated basic-pitch buffer split across a 2s sustained C4
+            {"midi": 60, "note": "C4", "confidence": 0.75, "start_time": 0.01, "end_time": 1.64},
+            {"midi": 60, "note": "C4", "confidence": 0.77, "start_time": 1.65, "end_time": 1.99},
+            # Genuine repeated staccato C4 struck 120ms later (must NOT be merged)
+            {"midi": 60, "note": "C4", "confidence": 0.80, "start_time": 2.12, "end_time": 2.35},
+        ]
+        cleaned = clean_detected_notes(events)
+        self.assertEqual(len(cleaned), 2)
+        self.assertAlmostEqual(cleaned[0]["start_time"], 0.01, places=2)
+        self.assertAlmostEqual(cleaned[0]["end_time"], 1.99, places=2)
+        self.assertAlmostEqual(cleaned[1]["start_time"], 2.12, places=2)
+
+    def test_clean_detected_notes_suppresses_harmonic_overtone_while_keeping_real_octaves(self):
+        # Exact pattern seen on data/audio/test/chord_C_major_CEGC.wav:
+        # C5 is real (long sustain 1.96s); C6 is a short weak harmonic ghost (0.43s, conf 0.55)
+        events = [
+            {"midi": 60, "note": "C4", "confidence": 0.66, "start_time": 0.01, "end_time": 1.97},
+            {"midi": 64, "note": "E4", "confidence": 0.78, "start_time": 0.01, "end_time": 1.97},
+            {"midi": 67, "note": "G4", "confidence": 0.74, "start_time": 0.01, "end_time": 1.97},
+            {"midi": 72, "note": "C5", "confidence": 0.60, "start_time": 0.01, "end_time": 1.97},
+            {"midi": 84, "note": "C6", "confidence": 0.55, "start_time": 0.01, "end_time": 0.44},
+        ]
+        cleaned = clean_detected_notes(events)
+        midis = [e["midi"] for e in cleaned]
+        self.assertEqual(midis, [60, 64, 67, 72])
+
+    def test_score_follower_multi_measure_window_and_chord_stagger(self):
+        roll_data = {
+            "notes": [
+                # M1: C major arpeggio
+                {"midi": 60, "note": "C4", "start_beat": 0.0, "duration_beats": 1.0, "part_index": 0, "measure": 1},
+                {"midi": 64, "note": "E4", "start_beat": 1.0, "duration_beats": 1.0, "part_index": 0, "measure": 1},
+                {"midi": 67, "note": "G4", "start_beat": 2.0, "duration_beats": 1.0, "part_index": 0, "measure": 1},
+                # M2: F major block chord + LH bass
+                {"midi": 41, "note": "F2", "start_beat": 4.0, "duration_beats": 2.0, "part_index": 1, "measure": 2},
+                {"midi": 65, "note": "F4", "start_beat": 4.0, "duration_beats": 2.0, "part_index": 0, "measure": 2},
+                {"midi": 69, "note": "A4", "start_beat": 4.0, "duration_beats": 2.0, "part_index": 0, "measure": 2},
+                {"midi": 72, "note": "C5", "start_beat": 4.0, "duration_beats": 2.0, "part_index": 0, "measure": 2},
+                # M3: G7 block chord
+                {"midi": 43, "note": "G2", "start_beat": 8.0, "duration_beats": 2.0, "part_index": 1, "measure": 3},
+                {"midi": 67, "note": "G4", "start_beat": 8.0, "duration_beats": 2.0, "part_index": 0, "measure": 3},
+                {"midi": 71, "note": "B4", "start_beat": 8.0, "duration_beats": 2.0, "part_index": 0, "measure": 3},
+            ]
+        }
+
+        # Performed M2-M3 with human chord stagger (A4 arrives 15ms before F4, C5 25ms later)
+        played = [
+            {"midi": 69, "start_time": 0.00, "end_time": 0.8},
+            {"midi": 41, "start_time": 0.01, "end_time": 0.8},
+            {"midi": 65, "start_time": 0.015, "end_time": 0.8},
+            {"midi": 72, "start_time": 0.025, "end_time": 0.8},
+            {"midi": 71, "start_time": 1.10, "end_time": 1.8},
+            {"midi": 43, "start_time": 1.11, "end_time": 1.8},
+            {"midi": 67, "start_time": 1.12, "end_time": 1.8},
+        ]
+        follower = ScoreFollower()
+        region = follower.find_target_region(played, roll_data, hand="both")
+        self.assertTrue(region["matched"])
+        self.assertEqual(region["measure_start"], 2)
+        self.assertEqual(region["measure_end"], 3)
+
+        target_notes = [n for n in roll_data["notes"] if 2 <= n["measure"] <= 3]
+        grade = follower.grade_region(played, target_notes)
+        self.assertEqual(len(grade["correct_events"]), 7)
+        self.assertEqual(grade["missing_events"], [])
+        self.assertEqual(grade["extra_events"], [])
+        self.assertEqual(grade["sequence_accuracy"], 1.0)
+
+    def test_score_follower_preserves_rapid_run_notes_and_catches_missed_repeats(self):
+        # 1) Rapid run (Mo M34 style: E5 -> F5 -> A5 within <60ms)
+        rapid_score = [
+            {"midi": 76, "note": "E5", "start_beat": 0.0, "duration_beats": 0.125, "part_index": 0, "measure": 34},
+            {"midi": 77, "note": "F5", "start_beat": 0.125, "duration_beats": 0.125, "part_index": 0, "measure": 34},
+            {"midi": 81, "note": "A5", "start_beat": 0.25, "duration_beats": 0.125, "part_index": 0, "measure": 34},
+        ]
+        fast_played_all = [
+            {"midi": 77, "start_time": 0.00, "end_time": 0.18},  # slightly early F5 inside 40ms window
+            {"midi": 76, "start_time": 0.02, "end_time": 0.18},
+            {"midi": 81, "start_time": 0.04, "end_time": 0.25},
+        ]
+        follower = ScoreFollower()
+        g_all = follower.grade_region(fast_played_all, rapid_score)
+        self.assertEqual(len(g_all["correct_events"]), 3)
+        self.assertEqual(g_all["missing_events"], [])
+
+        # Skipping F5 inside rapid run must be flagged missing (must NOT collapse rapid run into E5)
+        fast_played_skipped = [
+            {"midi": 76, "start_time": 0.00, "end_time": 0.18},
+            {"midi": 81, "start_time": 0.04, "end_time": 0.25},
+        ]
+        g_skip = follower.grade_region(fast_played_skipped, rapid_score)
+        self.assertEqual([x["midi"] for x in g_skip["missing_events"]], [77])
+
+        # 2) Repeated notes in score: C4 -> E4 -> C4; playing only C4 -> E4 must report 1 missing C4
+        rep_score = [
+            {"midi": 60, "note": "C4", "start_beat": 0.0, "duration_beats": 1.0, "part_index": 0, "measure": 1},
+            {"midi": 64, "note": "E4", "start_beat": 1.0, "duration_beats": 1.0, "part_index": 0, "measure": 1},
+            {"midi": 60, "note": "C4", "start_beat": 2.0, "duration_beats": 1.0, "part_index": 0, "measure": 1},
+        ]
+        g_rep = follower.grade_region(
+            [
+                {"midi": 60, "start_time": 0.0, "end_time": 0.4},
+                {"midi": 64, "start_time": 0.5, "end_time": 0.9},
+            ],
+            rep_score,
+        )
+        self.assertEqual(len(g_rep["correct_events"]), 2)
+        self.assertEqual([x["midi"] for x in g_rep["missing_events"]], [60])
+
+    def test_evaluate_practice_hand_filter_and_ui_dropdown(self):
+        session = ScoreSession(
+            session_id="p3_demo",
+            filename="demo.musicxml",
+            musicxml_path="demo.musicxml",
+            musicxml_name="demo.musicxml",
+            omr_engine="homr",
+            roll_data={
+                "notes": [
+                    {"midi": 64, "note": "E4", "start_beat": 0.0, "duration_beats": 1.0, "part_index": 0, "measure": 1},
+                    {"midi": 67, "note": "G4", "start_beat": 1.0, "duration_beats": 1.0, "part_index": 0, "measure": 1},
+                    {"midi": 48, "note": "C3", "start_beat": 0.0, "duration_beats": 2.0, "part_index": 1, "measure": 1},
+                ]
+            },
+            analysis={},
+        )
+
+        class _FakeTracker:
+            def detect_from_file(self, _path):
+                # Player practiced RH only (E4, G4)
+                return [
+                    {"midi": 64, "note": "E4", "confidence": 0.88, "start_time": 0.0, "end_time": 0.4},
+                    {"midi": 67, "note": "G4", "confidence": 0.87, "start_time": 0.5, "end_time": 0.9},
+                ]
+
+        audio_part = UploadedPart(filename="rh.wav", content=b"RIFF0000WAVE")
+        with patch("src.app.main._get_pitch_tracker", return_value=_FakeTracker()):
+            res_rh = _evaluate_practice_sync(session, audio_part, "auto", target_hand="rh")
+            res_both = _evaluate_practice_sync(session, audio_part, "auto", target_hand="both")
+
+        self.assertEqual(res_rh["target_hand"], "rh")
+        self.assertEqual(len(res_rh["correct"]), 2)
+        self.assertEqual(res_rh["missing"], [])
+        self.assertEqual([x["midi"] for x in res_both["missing"]], [48])
+
+        with open(os.path.join("src", "ui", "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        with open(os.path.join("src", "ui", "js", "app.js"), encoding="utf-8") as fh:
+            js = fh.read()
+        self.assertIn('id="practice-hand-dropdown"', html)
+        self.assertIn('id="practice-hand-menu"', html)
+        self.assertIn("không nên đạp pedal", html.lower())
+        self.assertIn('formData.append("target_hand"', js)
+
+    def test_benchmark_audio_suite_clean_improvement_and_alignment(self):
+        rep = run_audio_benchmark(run_wav_inference=False, include_demo_haru=False)
+        nc = rep["note_cleanup"]
+        al = rep["alignment"]
+        self.assertEqual(nc["files_evaluated"], 11)
+        self.assertGreater(nc["clean_event_f1"], nc["raw_event_f1"])
+        self.assertEqual(nc["clean_exact_files"], 11)
+        self.assertGreaterEqual(al["alignment_cases"], 6)
+        self.assertEqual(al["region_hit_rate"], 1.0)
+        self.assertEqual(al["rejection_passed"], al["rejection_checks"])
+
+    def test_pitch_tracker_prefers_onnx_and_clears_tf_legacy_keras_flag(self):
+        from types import SimpleNamespace
+
+        os.environ["TF_USE_LEGACY_KERAS"] = "1"
+        loaded_paths = []
+
+        class _FakeModel:
+            def __init__(self, p):
+                loaded_paths.append(str(p))
+
+        fake_bp = SimpleNamespace(
+            FilenameSuffix=SimpleNamespace(onnx="onnx", tflite="tflite"),
+            ICASSP_2022_MODEL_PATH="fake_tf_savedmodel",
+            build_icassp_2022_model_path=lambda sfx: f"fake_model.{sfx}",
+        )
+        fake_bp_inf = SimpleNamespace(Model=_FakeModel, predict=lambda *a, **k: (None, None, []))
+
+        with patch.dict("sys.modules", {"basic_pitch": fake_bp, "basic_pitch.inference": fake_bp_inf}):
+            with patch(
+                "src.audio.pitch_tracker.importlib.util.find_spec",
+                side_effect=lambda name: object() if name == "onnxruntime" else None,
+            ):
+                with patch("src.audio.pitch_tracker.os.path.exists", return_value=True):
+                    tracker = PitchTracker()
+                    m1 = tracker._get_model()
+                    m2 = tracker._get_model()
+
+        self.assertIs(m1, m2)
+        self.assertEqual(loaded_paths, ["fake_model.onnx"])
+        self.assertNotIn("TF_USE_LEGACY_KERAS", os.environ)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -19,7 +19,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261129e" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261130b" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js" defer></script>
 </head>
 
@@ -363,9 +363,18 @@
                   <span>BPM</span>
                   <input id="roll-bpm" class="tabular" type="number" min="20" max="300" value="100" />
                 </label>
-                <div class="hand-legend" title="Phân màu tay phải / tay trái">
-                  <span class="legend-item"><i class="dot dot-rh"></i>RH</span>
-                  <span class="legend-item"><i class="dot dot-lh"></i>LH</span>
+                <div class="volume-control" title="Âm lượng Piano">
+                  <button id="btn-roll-mute" class="btn-icon btn-icon-xs" type="button" title="Tắt / bật tiếng" aria-label="Tắt / bật tiếng">
+                    <svg id="icon-vol-on" class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M3 6.2h2.4L8.8 3.5v9L5.4 9.8H3V6.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                      <path d="M11 5.6a3.4 3.4 0 0 1 0 4.8M12.8 3.9a5.8 5.8 0 0 1 0 8.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                    </svg>
+                    <svg id="icon-vol-off" class="icon-xs hidden" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M3 6.2h2.4L8.8 3.5v9L5.4 9.8H3V6.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                      <path d="M11.2 6l3.2 4M14.4 6l-3.2 4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                  <input id="roll-volume" class="volume-slider" type="range" min="0" max="100" step="1" value="85" aria-label="Âm lượng Piano" />
                 </div>
               </div>
             </div>
@@ -382,8 +391,57 @@
               <div class="practice-title-group">
                 <span class="section-title">Kiểm tra luyện tập</span>
                 <select id="practice-measure-select" class="select-sm tabular" aria-label="Ô nhịp mục tiêu">
-                  <option value="auto">Tự dò ô nhịp (DTW)</option>
+                  <option value="auto">Tự dò đoạn (DTW)</option>
                 </select>
+
+                <!-- Hand Filter Dropdown (Gemini-style) -->
+                <div id="practice-hand-dropdown" class="model-dropdown hand-dropdown">
+                  <button
+                    id="practice-hand-trigger"
+                    class="model-trigger hand-trigger"
+                    type="button"
+                    aria-haspopup="listbox"
+                    aria-expanded="false"
+                    title="Chọn phần tay để chấm điểm"
+                  >
+                    <span class="model-trigger-main">
+                      <span class="model-dot"></span>
+                      <span id="practice-hand-label">Cả 2 tay</span>
+                    </span>
+                    <span class="model-trigger-meta">
+                      <span id="practice-hand-badge" class="model-badge model-badge-accent">Full</span>
+                      <svg class="icon-xs model-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M4.2 6.2 8 10l3.8-3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </span>
+                  </button>
+
+                  <div id="practice-hand-menu" class="model-menu hand-menu hidden" role="listbox" aria-label="Chọn tay kiểm tra">
+                    <button type="button" class="model-option active" data-hand="both" data-label="Cả 2 tay" data-badge="Full" role="option" aria-selected="true">
+                      <div class="model-option-head">
+                        <span class="model-option-title">Cả 2 tay</span>
+                        <span class="model-badge model-badge-accent">Full</span>
+                      </div>
+                      <span class="model-option-desc">So khớp đồng thời cả tay phải và tay trái</span>
+                    </button>
+
+                    <button type="button" class="model-option" data-hand="rh" data-label="Tay phải (RH)" data-badge="RH" role="option" aria-selected="false">
+                      <div class="model-option-head">
+                        <span class="model-option-title">Tay phải (RH)</span>
+                        <span class="model-badge">RH</span>
+                      </div>
+                      <span class="model-option-desc">Chỉ chấm phần giai điệu tay phải (tập tách tay)</span>
+                    </button>
+
+                    <button type="button" class="model-option" data-hand="lh" data-label="Tay trái (LH)" data-badge="LH" role="option" aria-selected="false">
+                      <div class="model-option-head">
+                        <span class="model-option-title">Tay trái (LH)</span>
+                        <span class="model-badge">LH</span>
+                      </div>
+                      <span class="model-option-desc">Chỉ chấm phần đệm tay trái (tập tách tay)</span>
+                    </button>
+                  </div>
+                </div>
               </div>
 
               <div class="practice-actions">
@@ -407,6 +465,10 @@
               </div>
             </div>
 
+            <div class="practice-pedal-tip">
+              Mẹo tập: <strong>Không nên đạp pedal</strong> để có kết quả chuẩn hơn.
+            </div>
+
             <div id="practice-error" class="alert alert-error alert-compact hidden"></div>
 
             <!-- Practice evaluation result -->
@@ -414,7 +476,7 @@
               <div class="practice-result-head">
                 <div class="practice-summary">
                   <button id="btn-jump-detected" class="measure-jump-btn tabular" type="button" title="Nhảy Piano Roll tới ô nhịp này">
-                    Ô nhịp <span id="res-measure-num">1</span> →
+                    <span id="res-measure-num">Ô nhịp 1</span> →
                   </button>
                   <span id="res-mode-tag" class="muted-note"></span>
                 </div>
@@ -545,7 +607,7 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/app.js?v=20261129e"></script>
+  <script type="module" src="/static/js/app.js?v=20261130b"></script>
 </body>
 
 </html>

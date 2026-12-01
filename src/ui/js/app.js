@@ -3,7 +3,7 @@
  * Explicit session store guarantees clearing or replacing a score resets all UI views cleanly.
  */
 
-import { PianoRollController, SOUND_PRESETS, DEFAULT_SOUND_PRESET } from "./piano_roll.js?v=20261129e";
+import { PianoRollController, SOUND_PRESETS, DEFAULT_SOUND_PRESET } from "./piano_roll.js?v=20261130b";
 
 const state = {
   queuedFiles: [],
@@ -16,6 +16,8 @@ const state = {
   recordTimerId: null,
   recordSeconds: 0,
   lastPracticeMeasure: 1,
+  practiceHand: "both",
+  prevVolume: 85,
   demoClip: null,
 };
 
@@ -83,11 +85,20 @@ const dom = {
   rollReadout: el("roll-readout"),
   rollScrubber: el("roll-scrubber"),
   rollBpm: el("roll-bpm"),
+  btnRollMute: el("btn-roll-mute"),
+  iconVolOn: el("icon-vol-on"),
+  iconVolOff: el("icon-vol-off"),
+  rollVolume: el("roll-volume"),
   rollCanvas: el("roll-canvas"),
   keyCanvas: el("key-canvas"),
 
   // Practice
   measureSelect: el("practice-measure-select"),
+  practiceHandDropdown: el("practice-hand-dropdown"),
+  practiceHandTrigger: el("practice-hand-trigger"),
+  practiceHandMenu: el("practice-hand-menu"),
+  practiceHandLabel: el("practice-hand-label"),
+  practiceHandBadge: el("practice-hand-badge"),
   practiceLoading: el("practice-loading"),
   btnRecordMic: el("btn-record-mic"),
   recordLabel: el("record-label"),
@@ -165,7 +176,10 @@ function closeSoundMenu() {
 function toggleSoundMenu() {
   if (!dom.soundMenu || !dom.soundTrigger) return;
   const isHidden = dom.soundMenu.classList.contains("hidden");
-  if (isHidden) closeOmrMenu();
+  if (isHidden) {
+    closeOmrMenu();
+    closePracticeHandMenu();
+  }
   dom.soundMenu.classList.toggle("hidden", !isHidden);
   dom.soundTrigger.setAttribute("aria-expanded", String(isHidden));
 }
@@ -482,7 +496,10 @@ function closeOmrMenu() {
 function toggleOmrMenu() {
   if (!dom.omrMenu || !dom.omrTrigger || dom.omrDropdown.classList.contains("disabled")) return;
   const isHidden = dom.omrMenu.classList.contains("hidden");
-  if (isHidden) closeSoundMenu();
+  if (isHidden) {
+    closeSoundMenu();
+    closePracticeHandMenu();
+  }
   dom.omrMenu.classList.toggle("hidden", !isHidden);
   dom.omrTrigger.setAttribute("aria-expanded", String(isHidden));
 }
@@ -526,12 +543,16 @@ document.addEventListener("click", (e) => {
   if (dom.soundDropdown && !dom.soundDropdown.contains(e.target)) {
     closeSoundMenu();
   }
+  if (dom.practiceHandDropdown && !dom.practiceHandDropdown.contains(e.target)) {
+    closePracticeHandMenu();
+  }
 });
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeOmrMenu();
     closeSoundMenu();
+    closePracticeHandMenu();
   }
 });
 
@@ -768,7 +789,7 @@ function activateScoreSession(payload) {
 }
 
 function populateMeasureSelect(notes, totalMeasures) {
-  dom.measureSelect.innerHTML = `<option value="auto">Tự dò ô nhịp (DTW)</option>`;
+  dom.measureSelect.innerHTML = `<option value="auto">Tự dò đoạn (DTW)</option>`;
   const measureNums = Array.from(new Set(notes.map((n) => n.measure))).sort((a, b) => a - b);
   const list = measureNums.length
     ? measureNums
@@ -846,6 +867,31 @@ dom.rollScrubber.addEventListener("input", (e) => {
 dom.rollBpm.addEventListener("change", (e) => {
   e.target.value = pianoRoll.setBpm(e.target.value);
 });
+
+function syncVolumeUI(vol) {
+  if (dom.rollVolume) dom.rollVolume.value = String(vol);
+  const muted = Number(vol) <= 0;
+  dom.iconVolOn?.classList.toggle("hidden", muted);
+  dom.iconVolOff?.classList.toggle("hidden", !muted);
+}
+
+dom.rollVolume?.addEventListener("input", (e) => {
+  const next = pianoRoll.setVolume(e.target.value);
+  if (next > 0) state.prevVolume = next;
+  syncVolumeUI(next);
+});
+
+dom.btnRollMute?.addEventListener("click", () => {
+  if (pianoRoll.volume > 0) {
+    state.prevVolume = pianoRoll.volume;
+    syncVolumeUI(pianoRoll.setVolume(0));
+  } else {
+    syncVolumeUI(pianoRoll.setVolume(state.prevVolume || 85));
+  }
+});
+
+if (pianoRoll.volume > 0) state.prevVolume = pianoRoll.volume;
+syncVolumeUI(pianoRoll.volume);
 
 /* --------------------------------------------------------------------------
    Practice Mode (Browser MediaRecorder + File Upload)
@@ -931,6 +977,58 @@ dom.practiceFileInput.addEventListener("change", (e) => {
   }
 });
 
+const HAND_LABELS = {
+  both: "Cả 2 tay",
+  rh: "Tay phải",
+  lh: "Tay trái",
+};
+
+function closePracticeHandMenu() {
+  if (!dom.practiceHandMenu || !dom.practiceHandTrigger) return;
+  dom.practiceHandMenu.classList.add("hidden");
+  dom.practiceHandTrigger.setAttribute("aria-expanded", "false");
+}
+
+function togglePracticeHandMenu() {
+  if (!dom.practiceHandMenu || !dom.practiceHandTrigger) return;
+  const isHidden = dom.practiceHandMenu.classList.contains("hidden");
+  if (isHidden) {
+    closeOmrMenu();
+    closeSoundMenu();
+  }
+  dom.practiceHandMenu.classList.toggle("hidden", !isHidden);
+  dom.practiceHandTrigger.setAttribute("aria-expanded", String(isHidden));
+}
+
+function selectPracticeHand(handKey) {
+  const safeKey = HAND_LABELS[handKey] ? handKey : "both";
+  state.practiceHand = safeKey;
+  dom.practiceHandMenu?.querySelectorAll(".model-option").forEach((opt) => {
+    const active = opt.dataset.hand === safeKey;
+    opt.classList.toggle("active", active);
+    opt.setAttribute("aria-selected", String(active));
+    if (active) {
+      if (dom.practiceHandLabel) dom.practiceHandLabel.textContent = opt.dataset.label || safeKey;
+      if (dom.practiceHandBadge) {
+        dom.practiceHandBadge.textContent = opt.dataset.badge || "";
+        dom.practiceHandBadge.classList.toggle("model-badge-accent", safeKey === "both");
+      }
+    }
+  });
+  closePracticeHandMenu();
+}
+
+dom.practiceHandTrigger?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  togglePracticeHandMenu();
+});
+
+dom.practiceHandMenu?.querySelectorAll(".model-option").forEach((opt) => {
+  opt.addEventListener("click", () => {
+    selectPracticeHand(opt.dataset.hand);
+  });
+});
+
 function showPracticeError(msg) {
   dom.practiceError.textContent = msg;
   dom.practiceError.classList.remove("hidden");
@@ -947,6 +1045,7 @@ async function submitPracticeAudio(file) {
   const formData = new FormData();
   formData.append("session_id", state.session.sessionId);
   formData.append("target_measure", dom.measureSelect.value || "auto");
+  formData.append("target_hand", state.practiceHand || "both");
   formData.append("audio", file);
 
   try {
@@ -977,6 +1076,24 @@ function renderNoteChips(container, items, emptyText = "—") {
     container.appendChild(span);
     return;
   }
+
+  if (items.length > 16) {
+    const counts = new Map();
+    for (const item of items) {
+      const key = `${item.midi}::${item.note}`;
+      if (!counts.has(key)) counts.set(key, { note: item.note, midi: item.midi, count: 0 });
+      counts.get(key).count += 1;
+    }
+    for (const entry of counts.values()) {
+      const chip = document.createElement("span");
+      chip.className = "note-chip";
+      chip.textContent = entry.count > 1 ? `${entry.note} ×${entry.count}` : entry.note;
+      chip.title = `MIDI ${entry.midi} (${entry.count} lần)`;
+      container.appendChild(chip);
+    }
+    return;
+  }
+
   for (const item of items) {
     const chip = document.createElement("span");
     chip.className = "note-chip";
@@ -987,11 +1104,19 @@ function renderNoteChips(container, items, emptyText = "—") {
 }
 
 function renderPracticeResult(result) {
-  state.lastPracticeMeasure = result.target_measure;
-  dom.resMeasureNum.textContent = String(result.target_measure);
-  dom.resModeTag.textContent = result.auto_detected
-    ? `(Tự dò bằng DTW · tách được ${result.detected_count} nốt)`
-    : `(Ô nhịp cố định · tách được ${result.detected_count} nốt)`;
+  const mStart = Number(result.measure_start ?? result.target_measure ?? 1);
+  const mEnd = Number(result.measure_end ?? mStart);
+  state.lastPracticeMeasure = mStart;
+
+  dom.resMeasureNum.textContent = mEnd > mStart ? `Ô nhịp ${mStart}–${mEnd}` : `Ô nhịp ${mStart}`;
+  const pct = Math.round((Number(result.sequence_accuracy ?? result.alignment_similarity ?? 0)) * 100);
+  const handName = HAND_LABELS[result.target_hand] || "Cả 2 tay";
+  const prefix = result.auto_detected ? "Tự dò DTW" : "Ô nhịp cố định";
+  if (result.matched === false) {
+    dom.resModeTag.textContent = `(! Độ khớp thấp ${pct}% · ${handName} · thử tắt pedal hoặc chọn ô nhịp · tách được ${result.detected_count} nốt)`;
+  } else {
+    dom.resModeTag.textContent = `(${prefix} · khớp ${pct}% · ${handName} · tách được ${result.detected_count} nốt)`;
+  }
 
   dom.resCorrectCount.textContent = String(result.correct?.length ?? 0);
   dom.resMissingCount.textContent = String(result.missing?.length ?? 0);
@@ -1004,7 +1129,7 @@ function renderPracticeResult(result) {
   dom.practiceResult.classList.remove("hidden");
 
   // Seek Piano Roll to detected measure & highlight keys on keyboard
-  pianoRoll.seekToMeasure(result.target_measure);
+  pianoRoll.seekToMeasure(mStart);
   pianoRoll.setPracticeHighlight({
     correct: result.correct || [],
     missing: result.missing || [],

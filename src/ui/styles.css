@@ -1022,30 +1022,20 @@ code {
   text-align: center;
 }
 
-.hand-legend {
+.volume-control {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-size: 11px;
+  gap: 5px;
+  padding-left: 2px;
   color: var(--text-muted);
-  padding-left: 4px;
 }
 
-.legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.volume-slider {
+  width: 74px;
+  height: 4px;
+  accent-color: var(--accent-bg);
+  cursor: pointer;
 }
-
-.dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  display: inline-block;
-}
-
-.dot-rh { background: #60a5fa; }
-.dot-lh { background: #a78bfa; }
 
 .roll-canvas-wrap {
   flex: 1;
@@ -1094,6 +1084,40 @@ code {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hand-dropdown {
+  flex-shrink: 0;
+}
+
+.hand-trigger {
+  min-width: 146px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  font-size: 12px;
+  gap: 7px;
+  box-shadow: none;
+}
+
+.hand-menu {
+  top: auto;
+  bottom: calc(100% + 6px);
+  left: 0;
+  right: auto;
+  width: min(300px, 86vw);
+  z-index: 65;
+}
+
+.practice-pedal-tip {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.practice-pedal-tip strong {
+  color: var(--text-secondary);
+  font-weight: 500;
 }
 
 .section-title {

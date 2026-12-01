@@ -370,10 +370,12 @@ class TestPianoAIBackend(unittest.TestCase):
         with open(os.path.join("src", "ui", "js", "app.js"), encoding="utf-8") as fh:
             app_js = fh.read()
 
-        self.assertIn(".dot-lh { background: #a78bfa; }", css)
-        self.assertIn("./piano_roll.js?v=20261129e", app_js)
-        self.assertIn("/static/js/app.js?v=20261129e", html)
-        self.assertIn("/static/styles.css?v=20261129e", html)
+        self.assertIn(".volume-slider", css)
+        self.assertNotIn('class="hand-legend"', html)
+        self.assertIn('id="roll-volume"', html)
+        self.assertIn("./piano_roll.js?v=20261130b", app_js)
+        self.assertIn("/static/js/app.js?v=20261130b", html)
+        self.assertIn("/static/styles.css?v=20261130b", html)
 
         node_bin = shutil.which("node")
         if not node_bin:
@@ -470,6 +472,8 @@ assertEq(origResolve(73, true, capturedHands), "#3b82f6", "RH active black key s
 assertEq(origResolve(60, false, capturedHands), "#818cf8", "Dual-hand white key blends");
 assertEq(rollRectFills[0].fillStyle, "#c4b5fd", "Active LH falling bar stays purple");
 assertEq(rollRectFills[2].fillStyle, "#93c5fd", "Active RH falling bar stays blue");
+assertEq(ctrl.setVolume(0), 0, "Mute volume sets 0");
+assertEq(ctrl.setVolume(65), 65, "Volume slider updates volume");
 """
         proc = subprocess.run(
             [node_bin, "--input-type=module", "-e", js_probe],
