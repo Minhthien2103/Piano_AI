@@ -54,7 +54,10 @@ def merge_musicxml_files(file_paths: list[str], output_path: str) -> str:
                 cloned = copy.deepcopy(measure)
                 if m_pos == 0:
                     print_el = cloned.find("print")
-                    if print_el is not None:
+                    if print_el is None:
+                        print_el = ET.Element("print", {"new-page": "yes", "new-system": "yes"})
+                        cloned.insert(0, print_el)
+                    else:
                         print_el.set("new-page", "yes")
                 target_part.append(cloned)
 

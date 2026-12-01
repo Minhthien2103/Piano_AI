@@ -19,7 +19,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261201a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261201f" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js" defer></script>
 </head>
 
@@ -516,11 +516,58 @@
         </section>
       </main>
 
-      <!-- Collapsible Right Side Panel -->
+      <!-- Resizable Right Drawer Panel -->
       <aside id="side-panel" class="side-panel">
-        <div class="panel-tabs" role="tablist">
-          <button type="button" class="panel-tab active" data-tab="chat" role="tab" aria-selected="true">Gia sư AI</button>
-          <button type="button" class="panel-tab" data-tab="analysis" role="tab" aria-selected="false">Phân tích &amp; Lịch tập</button>
+        <div id="panel-resizer" class="panel-resizer" role="separator" aria-orientation="vertical" title="Kéo sang trái / phải để chỉnh độ rộng cửa sổ"></div>
+
+        <div class="side-panel-inner">
+          <div class="panel-drawer-head">
+            <span id="panel-drawer-title" class="panel-drawer-title">Gia sư AI</span>
+            <button id="btn-close-drawer" class="btn-icon btn-icon-xs" type="button" title="Thu gọn cửa sổ" aria-label="Thu gọn cửa sổ">
+              <svg class="icon-xs" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path d="M3.5 3.5l7 7M10.5 3.5l-7 7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+
+        <!-- Tab 0: Synchronized Sheet Music Viewer (Original Image + Engraved MusicXML) -->
+        <div id="tab-sheet" class="panel-body hidden">
+          <div id="sheet-empty-score" class="panel-empty">
+            <p>Tải bản nhạc lên để xem tờ nhạc chạy thanh dẫn đồng bộ trực tiếp với Piano Roll.</p>
+          </div>
+
+          <div id="sheet-active-wrap" class="sheet-wrap hidden">
+            <div class="sheet-toolbar">
+              <div class="sheet-mode-switch" role="group" aria-label="Chế độ hiển thị bản nhạc">
+                <button id="btn-sheet-mode-image" type="button" class="sheet-mode-btn active" title="Hiển thị đúng ảnh/PDF gốc bạn đã tải lên">
+                  Ảnh gốc
+                </button>
+                <button id="btn-sheet-mode-engraved" type="button" class="sheet-mode-btn" title="Vẽ lại khuông nhạc từ file MusicXML AI đọc được">
+                  Khuông nhạc số
+                </button>
+              </div>
+
+              <div class="sheet-controls-right">
+                <span id="sheet-measure-badge" class="sheet-measure-badge tabular">Ô 1</span>
+                <button id="btn-sheet-autoscroll" type="button" class="sheet-ctrl-chip active" title="Tự động cuộn tờ nhạc theo dòng đang phát">
+                  Tự cuộn
+                </button>
+                <div class="sheet-zoom-group" title="Thu phóng bản nhạc">
+                  <button id="btn-sheet-zoom-out" type="button" class="btn-icon btn-icon-xs" aria-label="Thu nhỏ">−</button>
+                  <span id="sheet-zoom-label" class="sheet-zoom-label tabular">100%</span>
+                  <button id="btn-sheet-zoom-in" type="button" class="btn-icon btn-icon-xs" aria-label="Phóng to">+</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="sheet-mode-note" class="sheet-mode-note">
+              Ảnh gốc giữ 100% tờ nhạc tải lên · nhấn vào ô nhịp bất kỳ để tua
+            </div>
+
+            <div id="sheet-viewport" class="sheet-viewport">
+              <div id="sheet-stage" class="sheet-stage"></div>
+            </div>
+          </div>
         </div>
 
         <!-- Tab 1: AI Tutor Chat -->
@@ -577,7 +624,65 @@
             </div>
           </div>
         </div>
+        </div>
       </aside>
+
+      <!-- Far-Right Vertical Icon Toolbar Rail -->
+      <nav id="side-rail" class="side-rail" role="tablist" aria-orientation="vertical" aria-label="Thanh công cụ bên phải">
+        <div id="rail-active-pill" class="rail-active-pill" aria-hidden="true"></div>
+
+        <button
+          type="button"
+          class="panel-tab rail-btn"
+          data-tab="sheet"
+          data-title="Bản nhạc"
+          data-tooltip="Bản nhạc"
+          role="tab"
+          aria-selected="false"
+          aria-label="Bản nhạc"
+        >
+          <svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 18V5l12-2v13" />
+            <circle cx="6" cy="18" r="3" />
+            <circle cx="18" cy="16" r="3" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="panel-tab rail-btn active"
+          data-tab="chat"
+          data-title="Gia sư AI"
+          data-tooltip="Gia sư AI"
+          role="tab"
+          aria-selected="true"
+          aria-label="Gia sư AI"
+        >
+          <svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
+            <path d="M20 3v4" />
+            <path d="M22 5h-4" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="panel-tab rail-btn"
+          data-tab="analysis"
+          data-title="Phân tích &amp; Lịch tập"
+          data-tooltip="Phân tích &amp; Lịch tập"
+          role="tab"
+          aria-selected="false"
+          aria-label="Phân tích &amp; Lịch tập"
+        >
+          <svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 3v16a2 2 0 0 0 2 2h16" />
+            <path d="M8 16v-4" />
+            <path d="M13 16V9" />
+            <path d="M18 16V6" />
+          </svg>
+        </button>
+      </nav>
     </div>
   </div>
 
@@ -611,7 +716,7 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/app.js?v=20261201b"></script>
+  <script type="module" src="/static/js/app.js?v=20261201f"></script>
 </body>
 
 </html>

@@ -11,6 +11,7 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -79,6 +80,9 @@ class ScoreSession:
     rag_ready: bool = False
     rag_error: str | None = None
     warnings: list[str] = field(default_factory=list)
+    page_image_paths: list[str] = field(default_factory=list)
+    pages_dir: str | None = None
+    sheet_layout: dict[str, Any] = field(default_factory=dict)
 
 
 _SESSIONS: dict[str, ScoreSession] = {}
@@ -177,10 +181,16 @@ async def parse_multipart_request(request: Request) -> tuple[dict[str, str], dic
         return fields, files
 
 
+def _cleanup_session_files(session: ScoreSession | None) -> None:
+    if session and session.pages_dir and os.path.isdir(session.pages_dir):
+        shutil.rmtree(session.pages_dir, ignore_errors=True)
+
+
 def _store_session(session: ScoreSession) -> None:
     while len(_SESSIONS) >= MAX_ACTIVE_SESSIONS:
         oldest_key = next(iter(_SESSIONS))
-        _SESSIONS.pop(oldest_key, None)
+        evicted = _SESSIONS.pop(oldest_key, None)
+        _cleanup_session_files(evicted)
     _SESSIONS[session.session_id] = session
 
 
@@ -215,6 +225,20 @@ def _process_score_sync(
     out_dir = os.path.abspath(os.path.join(PROJECT_ROOT, RAW_MUSICXML_DIR))
     os.makedirs(out_dir, exist_ok=True)
 
+    session_id = uuid.uuid4().hex
+    session_pages_dir = os.path.join(out_dir, "_session_pages", session_id)
+    session_page_paths: list[str] = []
+
+    def _persist_session_pages(img_paths: list[str]) -> None:
+        if not img_paths:
+            return
+        os.makedirs(session_pages_dir, exist_ok=True)
+        for idx_p, src_p in enumerate(img_paths):
+            if os.path.isfile(src_p):
+                dst_p = os.path.join(session_pages_dir, f"page_{idx_p}.png")
+                shutil.copy2(src_p, dst_p)
+                session_page_paths.append(dst_p)
+
     used_engine = "musicxml"
     warnings: list[str] = []
 
@@ -243,6 +267,7 @@ def _process_score_sync(
 
                     _emit(0, 1, "Đang tách các trang PDF...", 8)
                     saved_paths = render_pdf_to_pngs(input_path, tmp_dir, base_name, dpi=200)
+                    _persist_session_pages(saved_paths)
                     tot_pages = len(saved_paths)
                     _emit(0, tot_pages, f"Đang khởi chạy HOMR...", 12)
 
@@ -261,6 +286,12 @@ def _process_score_sync(
                     musicxml_path = runner.process_pdf(input_path, base_name=base_name)
             else:
                 used_engine = "audiveris"
+                try:
+                    from src.omr.pdf_utils import render_pdf_to_pngs
+                    pdf_pngs = render_pdf_to_pngs(input_path, tmp_dir, base_name, dpi=180)
+                    _persist_session_pages(pdf_pngs)
+                except Exception:
+                    pass
                 _emit(1, 1, "Đang khởi chạy Audiveris...", 10)
 
                 def _on_aud_pdf_page(cur: int, tot: int) -> None:
@@ -279,6 +310,7 @@ def _process_score_sync(
 
             total_imgs = len(raw_images)
             _emit(0, total_imgs, f"Đang chuẩn bị {total_imgs} trang ảnh...", 8)
+            os.makedirs(session_pages_dir, exist_ok=True)
 
             if omr_engine == "homr":
                 used_engine = "homr"
@@ -291,6 +323,9 @@ def _process_score_sync(
                     p = os.path.join(tmp_dir, f"{base_name}_p{i}.png")
                     img.save(p, format="PNG")
                     saved_paths.append(p)
+                    disp_p = os.path.join(session_pages_dir, f"page_{i - 1}.png")
+                    shutil.copy2(p, disp_p)
+                    session_page_paths.append(disp_p)
 
                 def _on_homr_img_page(cur: int, tot: int) -> None:
                     pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
@@ -306,9 +341,12 @@ def _process_score_sync(
                 used_engine = "audiveris"
                 saved_paths = []
                 for i, f in enumerate(raw_images, start=1):
-                    img = Image.open(io.BytesIO(f.content)).convert("RGB")
-                    img = preprocess_for_audiveris(img)
+                    orig_img = Image.open(io.BytesIO(f.content)).convert("RGB")
+                    disp_p = os.path.join(session_pages_dir, f"page_{i - 1}.png")
+                    orig_img.save(disp_p, format="PNG")
+                    session_page_paths.append(disp_p)
 
+                    img = preprocess_for_audiveris(orig_img)
                     p = os.path.join(tmp_dir, f"{base_name}_p{i}.png")
                     img.save(p, format="PNG", dpi=(300, 300))
                     saved_paths.append(p)
@@ -349,13 +387,21 @@ def _process_score_sync(
 
     _emit(1, 1, "Đang phân tích độ khó...", 88)
 
-    # Parse MusicXML ONCE and reuse across Piano Roll, Analyzer, and RAG
+    # Parse MusicXML ONCE and reuse across Piano Roll, Analyzer, Sheet Layout, and RAG
     parser = MusicXMLParser()
     parsed_score = parser.parse_score(musicxml_path)
     roll_data = parser.parse_to_roll(
         musicxml_path,
         fix_omr_lh_octave=fix_lh_octave,
         score=parsed_score,
+    )
+
+    from src.omr.sheet_layout import build_sheet_layout
+
+    sheet_layout = build_sheet_layout(
+        musicxml_path,
+        roll_data=roll_data,
+        page_image_paths=session_page_paths,
     )
 
     scorer = DifficultyScorer()
@@ -401,7 +447,7 @@ def _process_score_sync(
 
     display_label = first_name if len(uploaded_files) == 1 else f"{first_name} (+{len(uploaded_files) - 1})"
     session = ScoreSession(
-        session_id=uuid.uuid4().hex,
+        session_id=session_id,
         filename=display_label,
         musicxml_path=musicxml_path,
         musicxml_name=os.path.basename(musicxml_path),
@@ -412,6 +458,9 @@ def _process_score_sync(
         rag_ready=rag_ready,
         rag_error=rag_error,
         warnings=warnings,
+        page_image_paths=session_page_paths,
+        pages_dir=session_pages_dir if session_page_paths else None,
+        sheet_layout=sheet_layout,
     )
     _store_session(session)
     return session
@@ -751,6 +800,7 @@ def _serialize_session(session: ScoreSession) -> dict[str, Any]:
         "rag_ready": session.rag_ready,
         "rag_error": session.rag_error,
         "warnings": session.warnings,
+        "sheet_layout": session.sheet_layout,
     }
 
 
@@ -763,7 +813,8 @@ async def process_score(request: Request):
 
     prev_id = fields.get("previous_session_id", "").strip()
     if prev_id:
-        _SESSIONS.pop(prev_id, None)
+        old_sess = _SESSIONS.pop(prev_id, None)
+        _cleanup_session_files(old_sess)
 
     omr_engine = fields.get("omr_engine", "homr").strip().lower()
     if omr_engine not in ("homr", "audiveris"):
@@ -826,10 +877,28 @@ async def download_musicxml(session_id: str):
     )
 
 
+@app.get("/api/score/{session_id}/page/{page_index}")
+async def get_score_page_image(session_id: str, page_index: int):
+    session = _SESSIONS.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Score session not found.")
+    if page_index < 0 or page_index >= len(session.page_image_paths):
+        raise HTTPException(status_code=404, detail="Requested sheet page image not found.")
+    img_path = session.page_image_paths[page_index]
+    if not os.path.isfile(img_path):
+        raise HTTPException(status_code=404, detail="Sheet page image file missing on disk.")
+    return FileResponse(
+        img_path,
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
 @app.delete("/api/score/{session_id}")
 async def delete_score_session(session_id: str):
-    existed = _SESSIONS.pop(session_id, None) is not None
-    return {"cleared": existed, "session_id": session_id}
+    removed = _SESSIONS.pop(session_id, None)
+    _cleanup_session_files(removed)
+    return {"cleared": removed is not None, "session_id": session_id}
 
 
 @app.post("/api/practice/evaluate")

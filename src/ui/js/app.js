@@ -3,7 +3,8 @@
  * Explicit session store guarantees clearing or replacing a score resets all UI views cleanly.
  */
 
-import { PianoRollController, SOUND_PRESETS, DEFAULT_SOUND_PRESET } from "./piano_roll.js?v=20261201b";
+import { PianoRollController, SOUND_PRESETS, DEFAULT_SOUND_PRESET } from "./piano_roll.js?v=20261201c";
+import { SheetViewController } from "./sheet_view.js?v=20261201c";
 
 const state = {
   queuedFiles: [],
@@ -22,6 +23,8 @@ const state = {
   practiceHand: "both",
   prevVolume: 85,
   demoClip: null,
+  activePanelTab: "chat",
+  customPanelWidth: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -123,10 +126,27 @@ const dom = {
   btnFocusSelectedMeasure: el("btn-focus-selected-measure"),
   btnClosePracticeRes: el("btn-close-practice-res"),
 
-  // Side Panel (Chat & Analysis)
+  // Side Panel (Sheet, Chat & Analysis) + Vertical Rail & Resizer
+  panelResizer: el("panel-resizer"),
+  panelDrawerTitle: el("panel-drawer-title"),
+  btnCloseDrawer: el("btn-close-drawer"),
+  railActivePill: el("rail-active-pill"),
   panelTabs: document.querySelectorAll(".panel-tab"),
+  tabSheet: el("tab-sheet"),
   tabChat: el("tab-chat"),
   tabAnalysis: el("tab-analysis"),
+  sheetEmptyScore: el("sheet-empty-score"),
+  sheetActiveWrap: el("sheet-active-wrap"),
+  btnSheetModeImage: el("btn-sheet-mode-image"),
+  btnSheetModeEngraved: el("btn-sheet-mode-engraved"),
+  sheetMeasureBadge: el("sheet-measure-badge"),
+  btnSheetAutoscroll: el("btn-sheet-autoscroll"),
+  btnSheetZoomOut: el("btn-sheet-zoom-out"),
+  sheetZoomLabel: el("sheet-zoom-label"),
+  btnSheetZoomIn: el("btn-sheet-zoom-in"),
+  sheetModeNote: el("sheet-mode-note"),
+  sheetViewport: el("sheet-viewport"),
+  sheetStage: el("sheet-stage"),
   chatEmptyScore: el("chat-empty-score"),
   chatActiveWrap: el("chat-active-wrap"),
   chatRagWarning: el("chat-rag-warning"),
@@ -152,6 +172,41 @@ const dom = {
 /* --------------------------------------------------------------------------
    Initialize Piano Roll Controller
    -------------------------------------------------------------------------- */
+const sheetView = new SheetViewController({
+  viewportEl: dom.sheetViewport,
+  stageEl: dom.sheetStage,
+  onSeekBeat: (targetBeat) => {
+    pianoRoll.seekToBeat(targetBeat);
+  },
+  onStatusChange: ({ mode, hasImages, zoom, autoScroll, measure }) => {
+    if (dom.btnSheetModeImage) {
+      dom.btnSheetModeImage.classList.toggle("active", mode === "image");
+      dom.btnSheetModeImage.disabled = !hasImages;
+      dom.btnSheetModeImage.title = hasImages
+        ? "Hiển thị đúng ảnh/PDF gốc bạn đã tải lên"
+        : "Bản nhạc tải trực tiếp từ MusicXML (không có ảnh gốc)";
+    }
+    if (dom.btnSheetModeEngraved) {
+      dom.btnSheetModeEngraved.classList.toggle("active", mode === "engraved");
+    }
+    if (dom.sheetMeasureBadge && measure) {
+      dom.sheetMeasureBadge.textContent = `Ô ${measure}`;
+    }
+    if (dom.btnSheetAutoscroll) {
+      dom.btnSheetAutoscroll.classList.toggle("active", Boolean(autoScroll));
+    }
+    if (dom.sheetZoomLabel) {
+      dom.sheetZoomLabel.textContent = `${Math.round((zoom || 1) * 100)}%`;
+    }
+    if (dom.sheetModeNote) {
+      dom.sheetModeNote.textContent =
+        mode === "image"
+          ? "Ảnh gốc giữ 100% tờ nhạc tải lên · nhấn vào ô nhịp bất kỳ để tua"
+          : "Khuông nhạc số vẽ từ MusicXML AI đọc được (khớp 100% tiếng Piano Roll) · nhấn vào ô để tua";
+    }
+  },
+});
+
 const pianoRoll = new PianoRollController({
   rollCanvas: dom.rollCanvas,
   keyCanvas: dom.keyCanvas,
@@ -159,6 +214,7 @@ const pianoRoll = new PianoRollController({
     dom.rollScrubber.value = beat;
     const bStr = beat < 0 ? beat.toFixed(1) : beat.toFixed(1);
     dom.rollReadout.textContent = `M${measure} · ${bStr}b`;
+    sheetView.setBeat(beat);
   },
   onPlayStateChange: (isPlaying) => {
     dom.iconPlay.classList.toggle("hidden", isPlaying);
@@ -292,22 +348,167 @@ dom.btnToggleTheme.addEventListener("click", () => {
   } catch (_) {}
 });
 
+const PANEL_TITLES = {
+  sheet: "Bản nhạc",
+  chat: "Gia sư AI",
+  analysis: "Phân tích & Lịch tập",
+};
+const PANEL_WIDTH_STORAGE_KEY = "piano_ai_panel_width";
+
+try {
+  const savedW = Number(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY));
+  if (Number.isFinite(savedW) && savedW >= 260 && savedW <= 1000) {
+    state.customPanelWidth = savedW;
+    dom.sidePanel?.style.setProperty("--panel-w", `${savedW}px`);
+  }
+} catch (_) {}
+
+function syncDrawerVisibilityUI() {
+  const isOpen = !dom.sidePanel.classList.contains("collapsed");
+  dom.btnTogglePanel?.classList.toggle("active", isOpen);
+
+  let activeBtn = null;
+  dom.panelTabs.forEach((b) => {
+    const active = isOpen && b.dataset.tab === state.activePanelTab;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
+    if (b.dataset.tab === state.activePanelTab) {
+      activeBtn = b;
+    }
+  });
+
+  if (activeBtn && dom.sidePanel) {
+    const iconCenterY = activeBtn.offsetTop + activeBtn.offsetHeight * 0.5;
+    dom.sidePanel.style.setProperty("--origin-y", `${Math.round(iconCenterY)}px`);
+    if (dom.railActivePill) {
+      const pillOffset = activeBtn.offsetTop - 10;
+      dom.railActivePill.style.setProperty("--pill-y", `${Math.round(pillOffset)}px`);
+      dom.railActivePill.classList.toggle("visible", isOpen);
+    }
+  } else if (dom.railActivePill) {
+    dom.railActivePill.classList.remove("visible");
+  }
+}
+
+function setDrawerOpen(open) {
+  dom.sidePanel.classList.toggle("collapsed", !open);
+  syncDrawerVisibilityUI();
+  if (open && state.activePanelTab === "sheet" && state.session) {
+    setTimeout(() => sheetView.refreshLayout(), 310);
+  }
+}
+
+function selectSidePanelTab(target, { forceOpen = true } = {}) {
+  if (!target) return;
+  state.activePanelTab = target;
+  if (dom.panelDrawerTitle) {
+    dom.panelDrawerTitle.textContent = PANEL_TITLES[target] || "Công cụ";
+  }
+  dom.tabSheet?.classList.toggle("hidden", target !== "sheet");
+  dom.tabChat.classList.toggle("hidden", target !== "chat");
+  dom.tabAnalysis.classList.toggle("hidden", target !== "analysis");
+
+  if (!state.customPanelWidth) {
+    dom.sidePanel.style.removeProperty("--panel-w");
+    dom.sidePanel.classList.toggle("sheet-wide", target === "sheet" && Boolean(state.session));
+  } else {
+    dom.sidePanel.classList.remove("sheet-wide");
+    dom.sidePanel.style.setProperty("--panel-w", `${state.customPanelWidth}px`);
+  }
+
+  if (forceOpen) {
+    dom.sidePanel.classList.remove("collapsed");
+  }
+  syncDrawerVisibilityUI();
+
+  if (target === "sheet" && state.session && !dom.sidePanel.classList.contains("collapsed")) {
+    setTimeout(() => sheetView.refreshLayout(), 310);
+  }
+}
+
+requestAnimationFrame(() => syncDrawerVisibilityUI());
+
 dom.btnTogglePanel.addEventListener("click", () => {
-  const collapsed = dom.sidePanel.classList.toggle("collapsed");
-  dom.btnTogglePanel.classList.toggle("active", !collapsed);
+  const willOpen = dom.sidePanel.classList.contains("collapsed");
+  setDrawerOpen(willOpen);
+});
+
+dom.btnCloseDrawer?.addEventListener("click", () => {
+  setDrawerOpen(false);
 });
 
 dom.panelTabs.forEach((btn) => {
   btn.addEventListener("click", () => {
     const target = btn.dataset.tab;
-    dom.panelTabs.forEach((b) => {
-      const active = b === btn;
-      b.classList.toggle("active", active);
-      b.setAttribute("aria-selected", String(active));
-    });
-    dom.tabChat.classList.toggle("hidden", target !== "chat");
-    dom.tabAnalysis.classList.toggle("hidden", target !== "analysis");
+    const isAlreadyOpenAndActive =
+      !dom.sidePanel.classList.contains("collapsed") && state.activePanelTab === target;
+    if (isAlreadyOpenAndActive) {
+      setDrawerOpen(false);
+    } else {
+      selectSidePanelTab(target, { forceOpen: true });
+    }
   });
+});
+
+// Horizontal Drag-to-Resize for Right Drawer Panel
+if (dom.panelResizer && dom.sidePanel) {
+  let dragging = false;
+
+  dom.panelResizer.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragging = true;
+    dom.panelResizer.setPointerCapture?.(e.pointerId);
+    document.body.classList.add("is-resizing-panel");
+  });
+
+  dom.panelResizer.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const panelRight = dom.sidePanel.getBoundingClientRect().right;
+    const maxW = Math.max(320, Math.floor(window.innerWidth * 0.65));
+    const nextW = Math.min(maxW, Math.max(260, Math.round(panelRight - e.clientX)));
+    state.customPanelWidth = nextW;
+    dom.sidePanel.classList.remove("sheet-wide");
+    dom.sidePanel.style.setProperty("--panel-w", `${nextW}px`);
+  });
+
+  const finishResize = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    try {
+      dom.panelResizer.releasePointerCapture?.(e.pointerId);
+      if (state.customPanelWidth) {
+        localStorage.setItem(PANEL_WIDTH_STORAGE_KEY, String(state.customPanelWidth));
+      }
+    } catch (_) {}
+    document.body.classList.remove("is-resizing-panel");
+    if (state.activePanelTab === "sheet" && state.session) {
+      sheetView.refreshLayout();
+    }
+  };
+
+  dom.panelResizer.addEventListener("pointerup", finishResize);
+  dom.panelResizer.addEventListener("pointercancel", finishResize);
+}
+
+dom.btnSheetModeImage?.addEventListener("click", () => {
+  sheetView.setMode("image");
+});
+
+dom.btnSheetModeEngraved?.addEventListener("click", () => {
+  sheetView.setMode("engraved");
+});
+
+dom.btnSheetAutoscroll?.addEventListener("click", () => {
+  sheetView.setAutoScroll(!sheetView.autoScroll);
+});
+
+dom.btnSheetZoomOut?.addEventListener("click", () => {
+  sheetView.adjustZoom(-0.15);
+});
+
+dom.btnSheetZoomIn?.addEventListener("click", () => {
+  sheetView.adjustZoom(0.15);
 });
 
 /* --------------------------------------------------------------------------
@@ -340,6 +541,11 @@ async function clearActiveScore({ deleteBackend = true } = {}) {
   dom.practiceFileInput.value = "";
 
   // Reset Side Panel
+  sheetView.clear();
+  dom.sheetActiveWrap?.classList.add("hidden");
+  dom.sheetEmptyScore?.classList.remove("hidden");
+  dom.sidePanel.classList.remove("sheet-wide");
+
   dom.chatActiveWrap.classList.add("hidden");
   dom.chatEmptyScore.classList.remove("hidden");
   resetChatThreadUI();
@@ -740,6 +946,7 @@ function activateScoreSession(payload) {
     analysis: payload.analysis,
     ragReady: payload.rag_ready,
     ragError: payload.rag_error,
+    sheetLayout: payload.sheet_layout || { has_images: false, page_count: 0, measures: [] },
   };
   state.chatHistory = [];
 
@@ -784,6 +991,15 @@ function activateScoreSession(payload) {
 
   // Populate Practice Measure selector
   populateMeasureSelect(roll.notes || [], m.total_measures || 1);
+
+  // Side Panel — Synchronized Sheet Viewer (auto-open Sheet tab so Play immediately tracks)
+  dom.sheetEmptyScore?.classList.add("hidden");
+  dom.sheetActiveWrap?.classList.remove("hidden");
+  sheetView.loadSession({
+    sessionId: state.session.sessionId,
+    sheetLayout: state.session.sheetLayout,
+  });
+  selectSidePanelTab("sheet");
 
   // Side Panel — Analysis
   renderAnalysisPanel(state.session.analysis);

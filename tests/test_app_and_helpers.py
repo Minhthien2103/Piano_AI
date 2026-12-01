@@ -159,6 +159,7 @@ class TestPianoAIBackend(unittest.TestCase):
             "/static/styles.css",
             "/static/js/app.js",
             "/static/js/piano_roll.js",
+            "/static/js/sheet_view.js",
             "/static/assets/app_icon.png",
         ]:
             status, headers, body = asyncio.run(_call_asgi("GET", route))
@@ -373,9 +374,13 @@ class TestPianoAIBackend(unittest.TestCase):
         self.assertIn(".volume-slider", css)
         self.assertNotIn('class="hand-legend"', html)
         self.assertIn('id="roll-volume"', html)
-        self.assertIn("./piano_roll.js?v=20261201b", app_js)
-        self.assertIn("/static/js/app.js?v=20261201b", html)
-        self.assertIn("/static/styles.css?v=20261201a", html)
+        self.assertIn("./piano_roll.js?v=20261201c", app_js)
+        self.assertIn("./sheet_view.js?v=20261201c", app_js)
+        self.assertIn("/static/js/app.js?v=20261201f", html)
+        self.assertIn("/static/styles.css?v=20261201f", html)
+        self.assertIn('id="side-rail"', html)
+        self.assertIn('id="rail-active-pill"', html)
+        self.assertIn('id="panel-resizer"', html)
 
         node_bin = shutil.which("node")
         if not node_bin:
@@ -600,6 +605,193 @@ if (events[events.length - 1].status !== "idle") throw new Error("Expected idle 
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"Node sound demo probe failed:\n{proc.stderr}\n{proc.stdout}")
+
+    def test_sheet_layout_page_endpoint_and_dual_mode_viewer_sync(self):
+        import glob
+        from src.app.main import get_score_page_image
+        from src.omr.sheet_layout import build_sheet_layout
+
+        with open(os.path.join("src", "ui", "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn('data-tab="sheet"', html)
+        self.assertIn('id="tab-sheet"', html)
+        self.assertIn('id="btn-sheet-mode-image"', html)
+        self.assertIn('id="btn-sheet-mode-engraved"', html)
+
+        # 1) Real benchmark sheet layout mapping (Cause I Love You)
+        bench_dir = os.path.join("data", "piano_sheet", "benchmark", "cause_i_love_you")
+        mxl_path = os.path.join(bench_dir, "cause-i-love-you.mxl")
+        imgs = sorted(glob.glob(os.path.join(bench_dir, "*.png")) + glob.glob(os.path.join(bench_dir, "*.jpg")))
+        if os.path.isfile(mxl_path) and imgs:
+            layout = build_sheet_layout(mxl_path, None, imgs[:2])
+            self.assertTrue(layout["has_images"])
+            self.assertEqual(layout["page_count"], 2)
+            self.assertGreater(len(layout["measures"]), 10)
+            m0 = layout["measures"][0]
+            self.assertGreaterEqual(m0["x0"], 0.0)
+            self.assertLess(m0["x0"], m0["x1"])
+            self.assertLessEqual(m0["x1"], 1.0)
+            self.assertLess(m0["y0"], m0["y1"])
+
+        # 2) Session page image serving & guaranteed cleanup on delete
+        with tempfile.TemporaryDirectory() as tmp_root:
+            pdir = os.path.join(tmp_root, "sess_pages")
+            os.makedirs(pdir, exist_ok=True)
+            p0 = os.path.join(pdir, "page_0.png")
+            Image.new("RGB", (300, 420), (255, 255, 255)).save(p0)
+
+            sess = ScoreSession(
+                session_id="sheet_sync_1",
+                filename="test_sheet.png",
+                musicxml_path="dummy.musicxml",
+                musicxml_name="dummy.musicxml",
+                omr_engine="homr",
+                roll_data={"notes": []},
+                analysis={"metrics": {}},
+                page_image_paths=[p0],
+                pages_dir=pdir,
+                sheet_layout={"has_images": True, "page_count": 1, "measures": []},
+            )
+            _store_session(sess)
+            resp = asyncio.run(get_score_page_image("sheet_sync_1", 0))
+            self.assertEqual(os.path.abspath(resp.path), os.path.abspath(p0))
+
+            asyncio.run(delete_score_session("sheet_sync_1"))
+            self.assertFalse(os.path.exists(pdir), "Expected session pages directory deleted on session clear")
+
+        # 3) Node test of SheetViewController (both image & engraved modes + beat interpolation + click-to-seek)
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed in active environment")
+
+        sheet_view_uri = Path(os.path.abspath(os.path.join("src", "ui", "js", "sheet_view.js"))).as_uri()
+        js_probe = f"""
+class MockClassList {{
+  constructor(initial = []) {{ this.set = new Set(initial); }}
+  add(... names) {{ names.forEach((n) => this.set.add(n)); }}
+  remove(...names) {{ names.forEach((n) => this.set.delete(n)); }}
+  toggle(name, force) {{
+    const shouldAdd = force === undefined ? !this.set.has(name) : Boolean(force);
+    if (shouldAdd) this.set.add(name); else this.set.delete(name);
+    return shouldAdd;
+  }}
+  contains(name) {{ return this.set.has(name); }}
+}}
+
+class MockEl {{
+  constructor(tag) {{
+    this.tagName = tag.toUpperCase();
+    this.style = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.listeners = {{}};
+    this._className = "";
+    this.classList = new MockClassList();
+    this.clientHeight = 400;
+    this.offsetHeight = 600;
+    this.offsetTop = 0;
+    this.scrollTop = 0;
+  }}
+  set className(val) {{
+    this._className = val;
+    this.classList = new MockClassList(String(val).split(/\\s+/).filter(Boolean));
+  }}
+  get className() {{ return Array.from(this.classList.set).join(" "); }}
+  set innerHTML(v) {{ this._html = v; if (v === "") this.children = []; }}
+  get innerHTML() {{ return this._html || ""; }}
+  appendChild(c) {{ this.children.push(c); return c; }}
+  append(...cs) {{ cs.forEach((c) => this.appendChild(c)); }}
+  addEventListener(ev, fn) {{ this.listeners[ev] = fn; }}
+  getBoundingClientRect() {{ return {{ left: 100, width: 200, top: 0, height: 80 }}; }}
+  querySelector(sel) {{
+    if (sel === "svg") return {{ viewBox: {{ baseVal: {{ width: 500, height: 800 }} }} }};
+    return null;
+  }}
+  scrollTo({{ top }}) {{ this.scrollTop = top; }}
+}}
+
+globalThis.document = {{
+  createElement: (tag) => new MockEl(tag),
+  head: new MockEl("head"),
+}};
+
+const fakeOsmd = {{
+  OpenSheetMusicDisplay: class {{
+    constructor(host) {{
+      this.host = host;
+      this.zoom = 1;
+      this.GraphicSheet = {{
+        MeasureList: [
+          [{{ stave: {{ x: 40, y: 80, width: 200, height: 90, getNoteStartX: () => 75 }} }}],
+          [{{ stave: {{ x: 240, y: 80, width: 210, height: 90 }} }}],
+        ],
+      }};
+    }}
+    async load() {{}}
+    render() {{}}
+  }},
+}};
+
+const {{ SheetViewController }} = await import({json.dumps(sheet_view_uri)});
+const vp = new MockEl("div");
+const stage = new MockEl("div");
+let sought = null;
+let lastStatus = null;
+
+const ctrl = new SheetViewController({{
+  viewportEl: vp,
+  stageEl: stage,
+  osmdLoader: async () => fakeOsmd,
+  xmlFetcher: async () => "<score-partwise/>",
+  onSeekBeat: (b, m) => {{ sought = {{ b, m }}; }},
+  onStatusChange: (st) => {{ lastStatus = st; }},
+}});
+
+ctrl.loadSession({{
+  sessionId: "s1",
+  sheetLayout: {{
+    has_images: true,
+    page_count: 1,
+    measures: [
+      {{ measure: 1, page_index: 0, system_index: 0, start_beat: 0, end_beat: 4, x0: 0.1, x1: 0.5, y0: 0.1, y1: 0.25 }},
+      {{ measure: 2, page_index: 0, system_index: 0, start_beat: 4, end_beat: 8, x0: 0.5, x1: 0.9, y0: 0.1, y1: 0.25 }},
+    ],
+  }},
+}});
+
+if (ctrl.mode !== "image") throw new Error("Expected default image mode when has_images=true");
+ctrl.setBeat(2.0); // halfway through Measure 1 (x0=0.1..x1=0.5 -> 30.000%)
+const ov0 = ctrl._pageOverlays.get(0);
+if (ov0.playheadBar.style.left !== "30.000%") throw new Error(`Unexpected playhead left: ${{ov0.playheadBar.style.left}}`);
+if (lastStatus.measure !== 1) throw new Error("Expected active measure 1");
+
+// Click hitbox on Measure 2 halfway -> seeks to beat 6.0
+const overlayDiv = stage.children[0].children[1];
+const m2Hitbox = overlayDiv.children[1];
+m2Hitbox.listeners.click({{ clientX: 200 }}); // (200 - 100) / 200 = 0.5 -> 4 + 0.5*4 = 6
+if (!sought || Math.abs(sought.b - 6) > 0.01 || sought.m !== 2) throw new Error("Expected click-to-seek beat 6 on M2");
+
+// Switch to engraved mode (OSMD) and verify noteStartX-adjusted playhead sync
+ctrl.setMode("engraved");
+await new Promise((r) => setTimeout(r, 20));
+if (!ctrl._engravedReady) throw new Error("Expected engraved OSMD mode ready");
+ctrl.setBeat(6.0); // halfway through Measure 2 in engraved coordinates
+if (ctrl.currentMeasure !== 2) throw new Error("Expected Measure 2 in engraved mode");
+
+// Direct MusicXML session (has_images=false) auto-selects engraved mode
+ctrl.loadSession({{
+  sessionId: "s2",
+  sheetLayout: {{ has_images: false, page_count: 0, measures: [{{ measure: 1, page_index: 0, system_index: 0, start_beat: 0, end_beat: 4 }}] }},
+}});
+if (ctrl.mode !== "engraved") throw new Error("Expected auto engraved mode when has_images=false");
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js_probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node sheet_view probe failed:\n{proc.stderr}\n{proc.stdout}")
 
 
 if __name__ == "__main__":
