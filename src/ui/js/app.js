@@ -33,12 +33,24 @@ const state = {
   marketQuery: "",
   openingSongId: null,
   chatBusy: false,
+  sidebarOpen: true,
+  savedSessions: [],
+  historyQuery: "",
+  activeChatSessionId: "",
+  editingHistoryId: null,
 };
 
 const el = (id) => document.getElementById(id);
 
 const dom = {
-  // Topbar
+  // Topbar & Left History Sidebar
+  btnToggleSidebar: el("btn-toggle-sidebar"),
+  leftSidebar: el("left-sidebar"),
+  btnSidebarNew: el("btn-sidebar-new"),
+  btnSidebarMarket: el("btn-sidebar-market"),
+  sidebarSearchInput: el("sidebar-search-input"),
+  sidebarCountPill: el("sidebar-count-pill"),
+  historyList: el("history-list"),
   btnBrandHome: el("btn-brand-home"),
   btnOpenMarket: el("btn-open-market"),
   marketCountBadge: el("market-count-badge"),
@@ -1006,7 +1018,7 @@ dom.btnProcessScore.addEventListener("click", async () => {
 /* --------------------------------------------------------------------------
    Render Active Studio Session
    -------------------------------------------------------------------------- */
-function activateScoreSession(payload) {
+function activateScoreSession(payload, { restoreHistory = null } = {}) {
   state.session = {
     sessionId: payload.session_id,
     filename: payload.filename,
@@ -1018,6 +1030,7 @@ function activateScoreSession(payload) {
     ragError: payload.rag_error,
     sheetLayout: payload.sheet_layout || { has_images: false, page_count: 0, measures: [] },
   };
+  state.activeChatSessionId = "";
   state.chatHistory = [];
 
   // Topbar pill & actions
@@ -1081,12 +1094,16 @@ function activateScoreSession(payload) {
   dom.chatEmptyScore.classList.add("hidden");
   dom.chatActiveWrap.classList.remove("hidden");
   resetChatThreadUI();
+  if (Array.isArray(restoreHistory) && restoreHistory.length) {
+    applyRestoredChatHistory(restoreHistory);
+  }
   if (!state.session.ragReady) {
     dom.chatRagWarning.textContent = `Gia sư AI chưa sẵn sàng: ${state.session.ragError || "Kiểm tra Ollama / Embeddings."}`;
     dom.chatRagWarning.classList.remove("hidden");
   } else {
     dom.chatRagWarning.classList.add("hidden");
   }
+  loadSavedSessions();
 }
 
 function populateMeasureSelect(notes, totalMeasures) {
@@ -1422,6 +1439,7 @@ async function submitPracticeAudio(file) {
       throw new Error(data.detail || `Lỗi chấm điểm (${res.status})`);
     }
     renderPracticeResult(data);
+    loadSavedSessions();
   } catch (err) {
     showPracticeError(err.message || "Không thể phân tích file âm thanh.");
   } finally {
@@ -1705,16 +1723,69 @@ async function sendChatQuestion(questionText, { retryAssistantNode = null } = {}
   dom.btnSendChat.disabled = true;
 
   let fullAnswer = "";
+  let renderedLen = 0;
+  let rafId = null;
+  let streamEnded = false;
+  let streamFailed = false;
+  let drainResolve = null;
+
+  const stopRenderPump = () => {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  };
+
+  const paintVisibleSlice = () => {
+    const visible = fullAnswer.slice(0, renderedLen);
+    setAssistantNodeState(pendingNode, {
+      html: renderSimpleMarkdown(visible) + `<span class="streaming-cursor"></span>`,
+      rawAnswer: fullAnswer,
+      showActions: false,
+      canCopy: false,
+      streaming: true,
+    });
+    dom.chatMessages.scrollTop = dom.chatMessages.scrollHeight;
+  };
+
+  const startRenderPump = () => {
+    if (rafId !== null || streamFailed) return;
+    const step = () => {
+      if (streamFailed) {
+        rafId = null;
+        if (drainResolve) drainResolve();
+        return;
+      }
+      const backlog = fullAnswer.length - renderedLen;
+      if (backlog > 0) {
+        const inc = streamEnded
+          ? Math.max(6, Math.ceil(backlog / 4))
+          : backlog <= 10
+            ? Math.max(2, Math.ceil(backlog / 3))
+            : Math.ceil(backlog / 5);
+        renderedLen = Math.min(fullAnswer.length, renderedLen + inc);
+        paintVisibleSlice();
+      }
+      if (!streamEnded || renderedLen < fullAnswer.length) {
+        rafId = requestAnimationFrame(step);
+      } else {
+        rafId = null;
+        if (drainResolve) drainResolve();
+      }
+    };
+    rafId = requestAnimationFrame(step);
+  };
 
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Accept: "application/x-ndjson",
+        Accept: "text/event-stream, application/x-ndjson",
       },
       body: JSON.stringify({
         session_id: state.session?.sessionId || "",
+        chat_session_id: state.session ? "" : state.activeChatSessionId || "",
         message: q,
         history: historyForReq,
       }),
@@ -1737,26 +1808,35 @@ async function sendChatQuestion(questionText, { retryAssistantNode = null } = {}
       buffer = lines.pop() || "";
 
       for (const rawLine of lines) {
-        const trimmed = rawLine.trim();
+        let trimmed = rawLine.trim();
         if (!trimmed) continue;
+        if (trimmed.startsWith("data:")) {
+          trimmed = trimmed.slice(5).trim();
+        }
+        if (!trimmed || trimmed === "[DONE]" || !trimmed.startsWith("{")) continue;
         const evt = JSON.parse(trimmed);
         if (evt.type === "token" && evt.delta) {
           fullAnswer += evt.delta;
-          setAssistantNodeState(pendingNode, {
-            html: renderSimpleMarkdown(fullAnswer) + `<span class="streaming-cursor"></span>`,
-            rawAnswer: fullAnswer,
-            showActions: false,
-            canCopy: false,
-            streaming: true,
-          });
-          dom.chatMessages.scrollTop = dom.chatMessages.scrollHeight;
+          startRenderPump();
         } else if (evt.type === "error") {
           throw new Error(evt.detail || "Không thể kết nối tới Gia sư AI.");
         } else if (evt.type === "done" && typeof evt.answer === "string") {
           fullAnswer = evt.answer;
+          if (!state.session && evt.chat_session_id) {
+            state.activeChatSessionId = evt.chat_session_id;
+          }
         }
       }
     }
+
+    streamEnded = true;
+    if (renderedLen < fullAnswer.length) {
+      await new Promise((resolve) => {
+        drainResolve = resolve;
+        startRenderPump();
+      });
+    }
+    stopRenderPump();
 
     const cleanAnswer = fullAnswer || "(Không có phản hồi)";
     setAssistantNodeState(pendingNode, {
@@ -1777,7 +1857,10 @@ async function sendChatQuestion(questionText, { retryAssistantNode = null } = {}
         { role: "assistant", content: fullAnswer }
       );
     }
+    loadSavedSessions();
   } catch (err) {
+    streamFailed = true;
+    stopRenderPump();
     const errText = err.message || "Không thể kết nối tới Gia sư AI.";
     const errHtml = fullAnswer
       ? renderSimpleMarkdown(fullAnswer) + `<p class="msg-error-text">(${escapeHtml(errText)})</p>`
@@ -1815,6 +1898,10 @@ dom.chatSuggestions.querySelectorAll(".suggestion-chip").forEach((chip) => {
 dom.btnClearChat.addEventListener("click", () => {
   if (state.chatBusy) return;
   state.chatHistory = [];
+  if (!state.session) {
+    state.activeChatSessionId = "";
+    renderHistoryList();
+  }
   resetChatThreadUI();
 });
 
@@ -2169,6 +2256,309 @@ dom.btnSyncMarket?.addEventListener("click", async () => {
 
 // Preload library catalog count & song titles silently at startup
 ensureLibraryLoaded();
+
+/* --------------------------------------------------------------------------
+   Left History Sidebar & Persistent Session Restoration (Gemini-style)
+   -------------------------------------------------------------------------- */
+const PIN_ICON_SVG = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5.5 2.5h5l-.8 4.2 2 1.8v1.2H8.5v4l-.5.8-.5-.8v-4H4.3V8.5l2-1.8-.8-4.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
+const EDIT_ICON_SVG = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M11.4 2.6a1.4 1.4 0 0 1 2 2L5.6 12.4l-2.8.8.8-2.8 7.8-7.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
+const TRASH_ICON_SVG = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.2 4.5h9.6M6.2 2.5h3.6M5 4.5l.6 8.6a1 1 0 0 0 1 .9h2.8a1 1 0 0 0 1-.9l.6-8.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+function applyRestoredChatHistory(historyList) {
+  state.chatHistory = [];
+  resetChatThreadUI();
+  let lastUserPrompt = "";
+  let lastUserStartIdx = -1;
+  for (const item of historyList || []) {
+    const role = item?.role;
+    const content = String(item?.content || "");
+    if (!content) continue;
+    if (role === "user") {
+      lastUserPrompt = content;
+      lastUserStartIdx = state.chatHistory.length;
+      state.chatHistory.push({ role: "user", content });
+      appendChatMessage("user", content);
+    } else if (role === "assistant") {
+      if (lastUserStartIdx < 0) {
+        lastUserStartIdx = state.chatHistory.length;
+      }
+      state.chatHistory.push({ role: "assistant", content });
+      const node = appendChatMessage("assistant", content, { prompt: lastUserPrompt });
+      node.dataset.historyStart = String(lastUserStartIdx);
+      lastUserStartIdx = -1;
+    }
+  }
+}
+
+function setSidebarOpen(open, { persist = true } = {}) {
+  state.sidebarOpen = Boolean(open);
+  dom.leftSidebar?.classList.toggle("collapsed", !state.sidebarOpen);
+  if (dom.btnToggleSidebar) {
+    dom.btnToggleSidebar.classList.toggle("active", state.sidebarOpen);
+    dom.btnToggleSidebar.setAttribute("aria-expanded", String(state.sidebarOpen));
+  }
+  if (persist) {
+    try {
+      localStorage.setItem("pianora_sidebar_open", state.sidebarOpen ? "1" : "0");
+    } catch (_) {}
+  }
+  if (state.activePanelTab === "sheet" && state.session) {
+    setTimeout(() => sheetView.refreshLayout(), 310);
+  }
+}
+
+(() => {
+  let initialOpen = window.innerWidth > 980;
+  try {
+    const saved = localStorage.getItem("pianora_sidebar_open");
+    if (saved === "1") initialOpen = true;
+    else if (saved === "0") initialOpen = false;
+  } catch (_) {}
+  setSidebarOpen(initialOpen, { persist: false });
+})();
+
+function formatRelativeTimeVi(tsSeconds) {
+  if (!tsSeconds) return "";
+  const diffSec = Math.max(0, Math.round(Date.now() / 1000 - Number(tsSeconds)));
+  if (diffSec < 60) return "Vừa xong";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} phút trước`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} giờ trước`;
+  const days = Math.floor(diffSec / 86400);
+  if (days === 1) return "Hôm qua";
+  if (days < 7) return `${days} ngày trước`;
+  const d = new Date(Number(tsSeconds) * 1000);
+  return `${d.getDate()}/${d.getMonth() + 1}`;
+}
+
+async function loadSavedSessions() {
+  try {
+    const res = await fetch("/api/sessions");
+    if (!res.ok) return;
+    const data = await res.json();
+    state.savedSessions = Array.isArray(data.sessions) ? data.sessions : [];
+    renderHistoryList();
+  } catch (_) {}
+}
+
+function renderHistoryList() {
+  if (!dom.historyList) return;
+  if (dom.sidebarCountPill) {
+    dom.sidebarCountPill.textContent = String(state.savedSessions.length);
+  }
+  const q = (state.historyQuery || "").trim().toLowerCase();
+  const filtered = state.savedSessions.filter((s) => {
+    if (!q) return true;
+    const hay = [s.title, s.omr_engine, s.key, s.last_prompt].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+
+  if (!filtered.length) {
+    dom.historyList.innerHTML = state.savedSessions.length
+      ? `<div class="history-empty">Không tìm thấy phiên nào khớp "${escapeHtml(state.historyQuery)}".</div>`
+      : `<div class="history-empty">Chưa có bài nhạc hay cuộc trò chuyện nào được lưu.</div>`;
+    return;
+  }
+
+  const activeId = state.session?.sessionId || state.activeChatSessionId || "";
+  dom.historyList.innerHTML = filtered
+    .map((s) => {
+      const isActive = s.session_id === activeId;
+      const isEditing = s.session_id === state.editingHistoryId;
+      const badgeText =
+        s.source_kind === "library"
+          ? "Kho"
+          : s.source_kind === "chat"
+            ? "Chat"
+            : s.omr_engine || "Score";
+      const specs = [s.key, s.time_signature].filter(Boolean).join(" · ");
+      const metaParts = [`<span class="history-badge">${escapeHtml(badgeText)}</span>`];
+      if (specs) metaParts.push(`<span>${escapeHtml(specs)}</span>`);
+      else if (s.chat_count > 0) metaParts.push(`<span>${s.chat_count} câu hỏi</span>`);
+      if (typeof s.last_accuracy === "number") {
+        metaParts.push(`<span class="history-acc tabular">Đạt ${s.last_accuracy}%</span>`);
+      }
+      metaParts.push(`<span>${escapeHtml(formatRelativeTimeVi(s.updated_at))}</span>`);
+
+      const titleArea = isEditing
+        ? `<input class="history-rename-input" type="text" value="${escapeHtml(s.title)}" data-rename-id="${escapeHtml(s.session_id)}" />`
+        : `<div class="history-item-title-row">${s.pinned ? `<span class="history-pin-dot" title="Đã ghim"></span>` : ""}<span class="history-item-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span></div>`;
+
+      return `
+        <div class="history-item ${isActive ? "active" : ""} ${isEditing ? "is-editing" : ""}" data-session-id="${escapeHtml(s.session_id)}" role="button" tabindex="0">
+          <div class="history-item-head">
+            ${titleArea}
+            <div class="history-item-actions">
+              <button type="button" class="history-act-btn btn-history-pin ${s.pinned ? "pinned" : ""}" data-sid="${escapeHtml(s.session_id)}" title="${s.pinned ? "Bỏ ghim" : "Ghim lên đầu"}">
+                ${PIN_ICON_SVG}
+              </button>
+              <button type="button" class="history-act-btn btn-history-rename" data-sid="${escapeHtml(s.session_id)}" title="Đổi tên">
+                ${EDIT_ICON_SVG}
+              </button>
+              <button type="button" class="history-act-btn btn-history-delete" data-sid="${escapeHtml(s.session_id)}" title="Xóa khỏi lịch sử">
+                ${TRASH_ICON_SVG}
+              </button>
+            </div>
+          </div>
+          <div class="history-item-meta">${metaParts.join("")}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  if (state.editingHistoryId) {
+    const inp = dom.historyList.querySelector(`.history-rename-input[data-rename-id="${CSS.escape(state.editingHistoryId)}"]`);
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  }
+}
+
+async function restoreHistorySession(sessionId) {
+  if (!sessionId || state.openingSongId) return;
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/restore`, {
+      method: "POST",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || "Không thể khôi phục phiên đã lưu.");
+    }
+
+    if (data.source_kind === "chat") {
+      await clearActiveScore({ deleteBackend: false });
+      state.activeChatSessionId = data.session_id;
+      applyRestoredChatHistory(data.chat_history || []);
+      selectSidePanelTab("chat", { forceOpen: true });
+      renderHistoryList();
+      return;
+    }
+
+    await clearActiveScore({ deleteBackend: false });
+    activateScoreSession(data, { restoreHistory: data.chat_history || [] });
+    if (data.chat_history?.length && (!data.sheet_layout?.page_count)) {
+      selectSidePanelTab("chat", { forceOpen: true });
+    }
+    renderHistoryList();
+  } catch (err) {
+    showUploadError(err.message || "Không thể khôi phục phiên này.");
+  }
+}
+
+async function commitHistoryRename(sessionId, newTitle) {
+  state.editingHistoryId = null;
+  const trimmed = (newTitle || "").trim();
+  if (!trimmed) {
+    renderHistoryList();
+    return;
+  }
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: trimmed }),
+    });
+    if (res.ok) {
+      if (state.session?.sessionId === sessionId) {
+        state.session.filename = trimmed;
+        if (dom.scoreName) dom.scoreName.textContent = trimmed;
+      }
+      await loadSavedSessions();
+      return;
+    }
+  } catch (_) {}
+  renderHistoryList();
+}
+
+dom.btnToggleSidebar?.addEventListener("click", () => {
+  setSidebarOpen(!state.sidebarOpen);
+});
+
+dom.btnSidebarNew?.addEventListener("click", async () => {
+  state.queuedFiles = [];
+  dom.fileInput.value = "";
+  renderQueuedFiles();
+  state.activeChatSessionId = "";
+  await clearActiveScore({ deleteBackend: true });
+  resetChatThreadUI();
+  renderHistoryList();
+});
+
+dom.btnSidebarMarket?.addEventListener("click", () => {
+  openMarketView();
+});
+
+dom.sidebarSearchInput?.addEventListener("input", (e) => {
+  state.historyQuery = e.target.value || "";
+  renderHistoryList();
+});
+
+dom.historyList?.addEventListener("click", async (e) => {
+  if (e.target.closest?.(".history-rename-input")) return;
+
+  const pinBtn = e.target.closest?.(".btn-history-pin");
+  if (pinBtn?.dataset?.sid) {
+    const sid = pinBtn.dataset.sid;
+    const item = state.savedSessions.find((x) => x.session_id === sid);
+    if (!item) return;
+    await fetch(`/api/sessions/${encodeURIComponent(sid)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned: !item.pinned }),
+    }).catch(() => {});
+    loadSavedSessions();
+    return;
+  }
+
+  const renameBtn = e.target.closest?.(".btn-history-rename");
+  if (renameBtn?.dataset?.sid) {
+    state.editingHistoryId = renameBtn.dataset.sid;
+    renderHistoryList();
+    return;
+  }
+
+  const delBtn = e.target.closest?.(".btn-history-delete");
+  if (delBtn?.dataset?.sid) {
+    const sid = delBtn.dataset.sid;
+    await fetch(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" }).catch(() => {});
+    if (state.session?.sessionId === sid) {
+      await clearActiveScore({ deleteBackend: false });
+    } else if (state.activeChatSessionId === sid) {
+      state.activeChatSessionId = "";
+      state.chatHistory = [];
+      resetChatThreadUI();
+    }
+    loadSavedSessions();
+    return;
+  }
+
+  const card = e.target.closest?.(".history-item");
+  if (card?.dataset?.sessionId) {
+    restoreHistorySession(card.dataset.sessionId);
+  }
+});
+
+dom.historyList?.addEventListener("keydown", (e) => {
+  const inp = e.target.closest?.(".history-rename-input");
+  if (!inp) return;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    commitHistoryRename(inp.dataset.renameId, inp.value);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    state.editingHistoryId = null;
+    renderHistoryList();
+  }
+});
+
+dom.historyList?.addEventListener("focusout", (e) => {
+  const inp = e.target.closest?.(".history-rename-input");
+  if (inp && state.editingHistoryId === inp.dataset.renameId) {
+    commitHistoryRename(inp.dataset.renameId, inp.value);
+  }
+});
+
+loadSavedSessions();
 
 /* --------------------------------------------------------------------------
    Pipeline Models Modal

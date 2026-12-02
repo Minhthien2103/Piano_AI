@@ -295,19 +295,39 @@ class _SystemLockedChatOllama:
         ]
 
     def invoke(self, prompt_text: str):
+        if hasattr(self._base, "invoke_locked"):
+            return self._base.invoke_locked(self._system_instruction, prompt_text)
         return self._base.invoke(self._to_messages(prompt_text))
 
     def stream(self, prompt_text: str):
+        if hasattr(self._base, "stream_locked"):
+            yield from self._base.stream_locked(self._system_instruction, prompt_text)
+            return
         yield from self._base.stream(self._to_messages(prompt_text))
 
 
 class MusicTutorChatbot:
-    def __init__(self, model_name: str = OLLAMA_MODEL_NAME, temperature: float = OLLAMA_TEMPERATURE):
-        from langchain_community.chat_models import ChatOllama
+    def __init__(
+        self,
+        model_name: str = OLLAMA_MODEL_NAME,
+        temperature: float = OLLAMA_TEMPERATURE,
+        base_url: str | None = None,
+        custom_llm: Any = None,
+    ):
+        import os
         from langchain_core.prompts import PromptTemplate
 
         self.model_name = model_name
-        raw_llm = ChatOllama(model=model_name, temperature=temperature)
+        if custom_llm is not None:
+            raw_llm = custom_llm
+        else:
+            from langchain_community.chat_models import ChatOllama
+
+            resolved_base = (base_url or os.getenv("PIANO_AI_OLLAMA_BASE_URL", "")).strip()
+            llm_kwargs: dict[str, Any] = {"model": model_name, "temperature": temperature}
+            if resolved_base:
+                llm_kwargs["base_url"] = resolved_base
+            raw_llm = ChatOllama(**llm_kwargs)
         top_system_lock = (
             "Bạn là Gia sư Piano & Nhạc lý thông minh của ứng dụng Pianora Studio.\n"
             "QUY TẮC TỐI THƯỢNG: Luôn trả lời cùng ngôn ngữ với câu hỏi của người dùng "

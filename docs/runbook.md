@@ -39,6 +39,13 @@ Local Windows development and execution for the FastAPI web server (`src/app/mai
   ```cmd
   Piano_AI.bat
   ```
+- **Deploy Serverless lên Modal GPU (Scale-to-Zero — 0đ khi không có truy cập):**
+  ```powershell
+  pip install modal
+  modal setup
+  modal deploy deploy/modal_app.py
+  ```
+  *(Kiến trúc tách Web CPU + `HOMR` T4 GPU 16GB + `Ollama qwen2.5:7b` T4 GPU 16GB đều đặt `min_containers=0`, dùng `modal.Volume` `pianora-data` để lưu lịch sử SQLite + model weights. Có thể đổi GPU qua env `PIANORA_MODAL_OMR_GPU` / `PIANORA_MODAL_LLM_GPU`.)*
 - **Default Endpoint:** `http://127.0.0.1:8000` (configurable via `PIANO_AI_HOST` and `PIANO_AI_PORT`).
 - **Writable State During Operation:**
   - `data/piano_sheet/benchmark/`: Benchmark suites (`<song>/` containing Ground Truth `.musicxml`/`.mxl`, source PDF/images, and cached OMR predictions).

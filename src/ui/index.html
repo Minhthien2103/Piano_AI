@@ -19,7 +19,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261202a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261202c" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js" defer></script>
 </head>
 
@@ -28,6 +28,13 @@
     <!-- Top Header -->
     <header class="topbar">
       <div class="topbar-left">
+        <button id="btn-toggle-sidebar" class="btn-icon active" type="button" title="Đóng / mở thanh lịch sử" aria-label="Đóng / mở thanh lịch sử bên trái" aria-expanded="true">
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.8" y="2.5" width="12.4" height="11" rx="1.8" stroke="currentColor" stroke-width="1.35" />
+            <line x1="6" y1="2.5" x2="6" y2="13.5" stroke="currentColor" stroke-width="1.35" />
+          </svg>
+        </button>
+
         <button id="btn-brand-home" class="brand brand-btn" type="button" title="Về trang chủ Pianora" aria-label="Về trang chủ Pianora">
           <svg class="icon-brand" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <rect x="2" y="3" width="16" height="14" rx="2.5" stroke="currentColor" stroke-width="1.5" />
@@ -192,9 +199,48 @@
       </div>
     </header>
 
-    <!-- Main 2-Region Workspace -->
+    <!-- Main 3-Region Gemini Workspace (Left History + Center Stage + Right Drawer) -->
     <div id="workspace" class="workspace">
-      <!-- Primary Stage (Left / Center) -->
+      <!-- Left Collapsible History Sidebar -->
+      <aside id="left-sidebar" class="left-sidebar" aria-label="Lịch sử bản nhạc và hội thoại">
+        <div class="left-sidebar-inner">
+          <div class="left-sidebar-top">
+            <button id="btn-sidebar-new" class="btn btn-primary btn-sm sidebar-new-btn" type="button">
+              <svg class="icon-xs" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path d="M7 2.5v9M2.5 7h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+              <span>Tập bài mới</span>
+            </button>
+            <button id="btn-sidebar-market" class="btn btn-outline btn-sm sidebar-market-btn" type="button" title="Mở Kho bản nhạc" aria-label="Mở Kho bản nhạc">
+              <svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2" y="2" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+                <rect x="9" y="2" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+                <rect x="2" y="9" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+                <rect x="9" y="9" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="sidebar-search-wrap">
+            <svg class="icon-xs sidebar-search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="7.2" cy="7.2" r="4.5" stroke="currentColor" stroke-width="1.35" />
+              <path d="M10.6 10.6l2.8 2.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+            </svg>
+            <input id="sidebar-search-input" type="search" placeholder="Tìm bài hoặc đoạn chat..." aria-label="Tìm trong lịch sử" />
+          </div>
+
+          <div class="sidebar-section-head">
+            <span>Lịch sử gần đây</span>
+            <span id="sidebar-count-pill" class="sidebar-count tabular">0</span>
+          </div>
+
+          <div id="history-list" class="history-list">
+            <div class="history-empty">Chưa có phiên nào được lưu.</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Primary Stage (Center) -->
       <main class="stage">
         <!-- State 1: Upload / Empty View -->
         <section id="upload-view" class="upload-view">
@@ -812,7 +858,7 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/app.js?v=20261202a"></script>
+  <script type="module" src="/static/js/app.js?v=20261202c"></script>
 </body>
 
 </html>

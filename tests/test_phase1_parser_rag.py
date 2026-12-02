@@ -202,8 +202,14 @@ class TestPhase1HybridRAG(unittest.TestCase):
                 messages.append(msg)
 
             fake_bot = object.__new__(MusicTutorChatbot)
-            with patch("src.app.main._get_chatbot", return_value=fake_bot):
-                await app(scope, receive, send)
+            with tempfile.TemporaryDirectory() as tmp_sess_dir:
+                from src.app.session_store import SessionStore
+
+                with patch("src.app.main._get_chatbot", return_value=fake_bot), patch(
+                    "src.app.main.get_session_store",
+                    return_value=SessionStore(tmp_sess_dir),
+                ):
+                    await app(scope, receive, send)
             status = next(m["status"] for m in messages if m["type"] == "http.response.start")
             raw = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
             return status, [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]

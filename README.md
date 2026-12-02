@@ -1,7 +1,8 @@
 # 🎹 Pianora
 
-Pianora is a **local-first, acoustic-only** full-stack practice studio that helps piano players convert sheet music into playable scores, understand music theory, hear realistic multi-instrument previews, and verify acoustic practice recordings without requiring MIDI keyboards or paid cloud LLM APIs.
+> **Live Web Workspace (Modal Serverless GPU):** [https://minhthien210306--pianora.us-east.modal.run](https://minhthien210306--pianora.us-east.modal.run)
 
+Pianora is a **local-first, acoustic-only** full-stack practice studio that helps piano players convert sheet music into playable scores, understand music theory, hear realistic multi-instrument previews, and verify acoustic practice recordings without requiring MIDI keyboards or paid cloud LLM APIs.
 ---
 
 ## Features
@@ -80,6 +81,14 @@ For detailed model versions, parameters, and environment overrides, see [`docs/m
   ```
 
 Open **`http://127.0.0.1:8000`** in your browser (`GET /api/health` confirms server readiness).
+
+- **Deploy serverless lên Modal (Scale-to-Zero — 0đ khi idle):**
+  ```powershell
+  pip install modal
+  modal setup
+  modal deploy deploy/modal_app.py
+  ```
+  Live URL: [https://minhthien210306--pianora.us-east.modal.run](https://minhthien210306--pianora.us-east.modal.run) (`deploy/modal_app.py`).
 
 ---
 

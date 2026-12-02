@@ -57,8 +57,14 @@ class _FakeCatalogEmbedder:
 class TestSongLibraryAndCatalogTutor(unittest.TestCase):
     def setUp(self):
         _SESSIONS.clear()
+        self._tmp_sessions = tempfile.TemporaryDirectory()
+        from src.app.session_store import SessionStore
+        self._store_patcher = patch("src.app.main.get_session_store", return_value=SessionStore(self._tmp_sessions.name))
+        self._store_patcher.start()
 
     def tearDown(self):
+        self._store_patcher.stop()
+        self._tmp_sessions.cleanup()
         _SESSIONS.clear()
 
     def test_benchmark_catalog_discovers_all_21_songs_and_incremental_sync(self):

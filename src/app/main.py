@@ -47,15 +47,16 @@ UI_DIR = os.path.join(PROJECT_ROOT, "src", "ui")
 app = FastAPI(title="Pianora Studio", version="2.0.0")
 
 
-@app.middleware("http")
-async def _disable_static_cache(request: Request, call_next):
-    response = await call_next(request)
-    if request.url.path == "/" or request.url.path.startswith("/static/"):
+class _NoCacheStaticFiles(StaticFiles):
+    """Serve static frontend assets with no-cache headers without wrapping API streams in BaseHTTPMiddleware."""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    return response
+        return response
 
 
-app.mount("/static", StaticFiles(directory=UI_DIR), name="static")
+app.mount("/static", _NoCacheStaticFiles(directory=UI_DIR), name="static")
 
 PITCH_NAMES_ASCII = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 MAX_ACTIVE_SESSIONS = 6
@@ -91,8 +92,32 @@ _EMBEDDER_SINGLETON: Any = None
 _CHATBOT_SINGLETON: Any = None
 _TRACKER_SINGLETON: Any = None
 _LIBRARY_RETRIEVER_SINGLETON: Any = None
+_SESSION_STORE_SINGLETON: Any = None
+_REMOTE_HOMR_HANDLER: Callable[..., tuple[str, list[str]]] | None = None
+_REMOTE_LLM_ADAPTER: Any = None
 _RUNTIME_SLM_MODEL: str = OLLAMA_MODEL_NAME
 _RUNTIME_EMBED_DEVICE: str = EMBEDDING_DEVICE
+
+
+def get_session_store():
+    global _SESSION_STORE_SINGLETON
+    if _SESSION_STORE_SINGLETON is None:
+        from src.app.session_store import SessionStore
+        _SESSION_STORE_SINGLETON = SessionStore()
+    return _SESSION_STORE_SINGLETON
+
+
+def register_remote_homr_handler(handler: Callable[..., tuple[str, list[str]]] | None) -> None:
+    """Optional hook used by serverless deployments (e.g. Modal) to offload HOMR GPU inference."""
+    global _REMOTE_HOMR_HANDLER
+    _REMOTE_HOMR_HANDLER = handler
+
+
+def register_remote_llm_adapter(adapter: Any) -> None:
+    """Optional hook used by serverless deployments (e.g. Modal) to stream LLM via remote GPU worker."""
+    global _REMOTE_LLM_ADAPTER, _CHATBOT_SINGLETON
+    _REMOTE_LLM_ADAPTER = adapter
+    _CHATBOT_SINGLETON = None
 
 
 def _get_library_retriever():
@@ -115,7 +140,10 @@ def _get_chatbot():
     global _CHATBOT_SINGLETON
     if _CHATBOT_SINGLETON is None:
         from src.rag.chatbot import MusicTutorChatbot
-        _CHATBOT_SINGLETON = MusicTutorChatbot(model_name=_RUNTIME_SLM_MODEL)
+        _CHATBOT_SINGLETON = MusicTutorChatbot(
+            model_name=_RUNTIME_SLM_MODEL,
+            custom_llm=_REMOTE_LLM_ADAPTER,
+        )
     return _CHATBOT_SINGLETON
 
 
@@ -203,6 +231,24 @@ def _store_session(session: ScoreSession) -> None:
     _SESSIONS[session.session_id] = session
 
 
+def _run_homr_images(
+    image_paths: list[str],
+    base_name: str,
+    out_dir: str,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> tuple[str, list[str]]:
+    if _REMOTE_HOMR_HANDLER is not None:
+        return _REMOTE_HOMR_HANDLER(image_paths, base_name, out_dir, on_progress)
+    from src.omr.homr_runner import HomrRunner
+
+    return HomrRunner(output_dir=out_dir).process_images(
+        image_paths,
+        base_name,
+        on_progress=on_progress,
+        return_warnings=True,
+    )
+
+
 def _process_score_sync(
     uploaded_files: list[UploadedPart],
     omr_engine: str,
@@ -267,10 +313,6 @@ def _process_score_sync(
 
             if omr_engine == "homr":
                 used_engine = "homr"
-                from src.omr.homr_runner import HomrRunner
-
-                runner = HomrRunner(output_dir=out_dir)
-
                 try:
                     from src.omr.pdf_utils import render_pdf_to_pngs
 
@@ -278,21 +320,25 @@ def _process_score_sync(
                     saved_paths = render_pdf_to_pngs(input_path, tmp_dir, base_name, dpi=200)
                     _persist_session_pages(saved_paths)
                     tot_pages = len(saved_paths)
-                    _emit(0, tot_pages, f"Đang khởi chạy HOMR...", 12)
+                    _emit(0, tot_pages, "Đang khởi chạy HOMR...", 12)
 
                     def _on_homr_pdf_page(cur: int, tot: int) -> None:
                         pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
                         _emit(cur, tot, f"Đang đọc trang {cur}/{tot}...", pct)
 
-                    musicxml_path, warnings = runner.process_images(
+                    musicxml_path, warnings = _run_homr_images(
                         saved_paths,
                         base_name,
+                        out_dir,
                         on_progress=_on_homr_pdf_page,
-                        return_warnings=True,
                     )
                 except RuntimeError:
+                    if _REMOTE_HOMR_HANDLER is not None:
+                        raise
+                    from src.omr.homr_runner import HomrRunner
+
                     _emit(1, 1, "Đang đọc PDF bằng HOMR...", 25)
-                    musicxml_path = runner.process_pdf(input_path, base_name=base_name)
+                    musicxml_path = HomrRunner(output_dir=out_dir).process_pdf(input_path, base_name=base_name)
             else:
                 used_engine = "audiveris"
                 try:
@@ -323,9 +369,6 @@ def _process_score_sync(
 
             if omr_engine == "homr":
                 used_engine = "homr"
-                from src.omr.homr_runner import HomrRunner
-
-                runner = HomrRunner(output_dir=out_dir)
                 saved_paths = []
                 for i, f in enumerate(raw_images, start=1):
                     img = Image.open(io.BytesIO(f.content)).convert("RGB")
@@ -340,11 +383,11 @@ def _process_score_sync(
                     pct = 12 + int(((cur - 1) / max(tot, 1)) * 72)
                     _emit(cur, tot, f"Đang đọc trang {cur}/{tot}...", pct)
 
-                musicxml_path, warnings = runner.process_images(
+                musicxml_path, warnings = _run_homr_images(
                     saved_paths,
                     base_name,
+                    out_dir,
                     on_progress=_on_homr_img_page,
-                    return_warnings=True,
                 )
             else:
                 used_engine = "audiveris"
@@ -472,6 +515,10 @@ def _process_score_sync(
         sheet_layout=sheet_layout,
     )
     _store_session(session)
+    try:
+        get_session_store().save_score_session(session, source_kind="upload")
+    except Exception:
+        pass
     return session
 
 
@@ -631,12 +678,18 @@ def _evaluate_practice_sync(
 
 class ChatRequest(BaseModel):
     session_id: str = ""
+    chat_session_id: str = ""
     message: str
     history: list[dict[str, str]] = []
 
 
 class OpenLibraryRequest(BaseModel):
     previous_session_id: str = ""
+
+
+class UpdateSessionRequest(BaseModel):
+    title: str | None = None
+    pinned: bool | None = None
 
 
 @app.get("/", include_in_schema=False)
@@ -804,6 +857,10 @@ def _open_library_song_sync(
         sheet_layout=sheet_layout,
     )
     _store_session(session)
+    try:
+        get_session_store().save_score_session(session, source_kind="library", song_id=song_id)
+    except Exception:
+        pass
     return session
 
 
@@ -1156,6 +1213,123 @@ async def delete_score_session(session_id: str):
     return {"cleared": removed is not None, "session_id": session_id}
 
 
+def _ensure_session_qa_chain(session: ScoreSession) -> Any:
+    """Lazily rebuild vector store + hybrid QA chain when a restored session starts chatting."""
+    if session.qa_chain is not None:
+        return session.qa_chain
+    if not session.musicxml_path or not os.path.isfile(session.musicxml_path):
+        session.rag_ready = False
+        session.rag_error = "Không tìm thấy file MusicXML của phiên đã lưu."
+        return None
+    try:
+        from src.parser.mxml_parser import MusicXMLParser
+
+        parser = MusicXMLParser()
+        parsed_score = parser.parse_score(session.musicxml_path)
+        global_summary, measure_docs = parser.parse_to_rag_documents(
+            session.musicxml_path,
+            score=parsed_score,
+            analysis=session.analysis,
+            roll_data=session.roll_data,
+        )
+        embedder = _get_embedder()
+        vector_store = embedder.embed_documents(measure_docs)
+        chatbot = _get_chatbot()
+        session.qa_chain = chatbot.get_qa_chain(
+            vector_store,
+            score_summary=global_summary,
+            measure_docs=measure_docs,
+        )
+        session.rag_ready = True
+        session.rag_error = None
+        return session.qa_chain
+    except Exception as exc:
+        session.rag_ready = False
+        session.rag_error = str(exc)
+        return None
+
+
+@app.get("/api/sessions")
+async def list_saved_sessions():
+    sessions = await run_in_threadpool(get_session_store().list_sessions)
+    return {"sessions": sessions}
+
+
+@app.post("/api/sessions/{session_id}/restore")
+async def restore_saved_session(session_id: str):
+    rec = await run_in_threadpool(get_session_store().get_session, session_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên lịch sử này.")
+
+    if rec.get("source_kind") == "chat":
+        return {
+            "session_id": rec["session_id"],
+            "source_kind": "chat",
+            "title": rec["title"],
+            "pinned": rec["pinned"],
+            "chat_history": rec.get("chat_history") or [],
+        }
+
+    # Check if already live in memory so qa_chain & temp state are preserved cleanly
+    live = _SESSIONS.get(session_id)
+    if live is None:
+        live = ScoreSession(
+            session_id=rec["session_id"],
+            filename=rec["title"],
+            musicxml_path=rec["musicxml_path"],
+            musicxml_name=rec["musicxml_name"],
+            omr_engine=rec["omr_engine"],
+            roll_data=rec["roll_data"],
+            analysis=rec["analysis"],
+            qa_chain=None,
+            rag_ready=bool(rec["musicxml_path"] and os.path.isfile(rec["musicxml_path"])),
+            rag_error=None,
+            warnings=rec.get("warnings") or [],
+            page_image_paths=rec.get("page_image_paths") or [],
+            # Keep pages_dir=None so closing active view (×) never deletes permanent history assets
+            pages_dir=None,
+            sheet_layout=rec.get("sheet_layout") or {"has_images": False, "page_count": 0, "measures": []},
+        )
+        _store_session(live)
+
+    payload = _serialize_session(live)
+    payload.update(
+        {
+            "source_kind": rec["source_kind"],
+            "song_id": rec["song_id"],
+            "pinned": rec["pinned"],
+            "chat_history": rec.get("chat_history") or [],
+            "last_practice": rec.get("last_practice") or {},
+        }
+    )
+    return payload
+
+
+@app.patch("/api/sessions/{session_id}")
+async def update_saved_session(session_id: str, payload: UpdateSessionRequest):
+    updated = await run_in_threadpool(
+        get_session_store().update_session,
+        session_id,
+        title=payload.title,
+        pinned=payload.pinned,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên lịch sử này.")
+    if session_id in _SESSIONS and payload.title:
+        _SESSIONS[session_id].filename = updated["title"]
+    return {"session": updated}
+
+
+@app.delete("/api/sessions/{session_id}")
+async def delete_saved_session(session_id: str):
+    removed = _SESSIONS.pop(session_id, None)
+    _cleanup_session_files(removed)
+    deleted = await run_in_threadpool(get_session_store().delete_session, session_id)
+    if not deleted and removed is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên lịch sử này.")
+    return {"deleted": True, "session_id": session_id}
+
+
 @app.post("/api/practice/evaluate")
 async def evaluate_practice(request: Request):
     fields, files = await parse_multipart_request(request)
@@ -1178,6 +1352,10 @@ async def evaluate_practice(request: Request):
             target_measure,
             target_hand,
         )
+        try:
+            await run_in_threadpool(get_session_store().update_practice_summary, session_id, result)
+        except Exception:
+            pass
         return result
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Audio evaluation failed: {e}")
@@ -1203,9 +1381,29 @@ async def chat_with_tutor(payload: ChatRequest, request: Request):
         session = _SESSIONS.get(sid)
         if not session:
             raise HTTPException(status_code=404, detail="Score session not found. Please upload a score first.")
+        if session.qa_chain is None and session.rag_ready:
+            await run_in_threadpool(_ensure_session_qa_chain, session)
         if not session.rag_ready or session.qa_chain is None:
             detail = session.rag_error or "RAG tutor is not initialized for this score."
             raise HTTPException(status_code=503, detail=f"RAG unavailable: {detail}")
+
+    persist_chat_sid = sid or (payload.chat_session_id or "").strip() or f"chat_{uuid.uuid4().hex[:12]}"
+
+    def _persist_turn(answer_text: str) -> None:
+        if not answer_text:
+            return
+        try:
+            updated_hist = list(payload.history or []) + [
+                {"role": "user", "content": question},
+                {"role": "assistant", "content": answer_text},
+            ]
+            get_session_store().save_chat_history(
+                persist_chat_sid,
+                updated_hist,
+                fallback_title=question,
+            )
+        except Exception:
+            pass
 
     def _prepare_library_ctx() -> str:
         try:
@@ -1226,9 +1424,11 @@ async def chat_with_tutor(payload: ChatRequest, request: Request):
     library_ctx = await run_in_threadpool(_prepare_library_ctx)
     active_chain = session.qa_chain if session else None
     chatbot = _get_chatbot()
-    accept = request.headers.get("accept", "")
+    accept = request.headers.get("accept", "").lower()
+    use_sse = "text/event-stream" in accept
+    use_ndjson = "application/x-ndjson" in accept
 
-    if "application/x-ndjson" in accept:
+    if use_sse or use_ndjson:
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
@@ -1246,7 +1446,9 @@ async def chat_with_tutor(payload: ChatRequest, request: Request):
                 ):
                     full_parts.append(delta)
                     _push({"type": "token", "delta": delta})
-                _push({"type": "done", "answer": "".join(full_parts)})
+                final_answer = "".join(full_parts)
+                _persist_turn(final_answer)
+                _push({"type": "done", "answer": final_answer, "chat_session_id": persist_chat_sid})
             except Exception as exc:
                 _push({"type": "error", "detail": _format_ollama_error(str(exc))})
             finally:
@@ -1259,12 +1461,19 @@ async def chat_with_tutor(payload: ChatRequest, request: Request):
                 item = await q.get()
                 if item is None:
                     break
-                yield json.dumps(item, ensure_ascii=False) + "\n"
+                payload_str = json.dumps(item, ensure_ascii=False)
+                if use_sse:
+                    yield f"data: {payload_str}\n\n"
+                else:
+                    yield payload_str + "\n"
 
         return StreamingResponse(
             _stream_chat(),
-            media_type="application/x-ndjson",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            media_type="text/event-stream" if use_sse else "application/x-ndjson",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     try:
@@ -1275,7 +1484,8 @@ async def chat_with_tutor(payload: ChatRequest, request: Request):
             payload.history,
             library_ctx,
         )
-        return {"answer": answer}
+        await run_in_threadpool(_persist_turn, answer)
+        return {"answer": answer, "chat_session_id": persist_chat_sid}
     except Exception as e:
         err_msg = str(e)
         if "Connection refused" in err_msg or "11434" in err_msg or "ConnectError" in err_msg:
