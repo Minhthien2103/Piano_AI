@@ -226,19 +226,31 @@ def _detect_page_systems(
     local_bg = (csum[k_vert : k_vert + sh] - csum[:sh]) / float(k_vert)
     horiz_line_mask = (local_bg - arr) > 16.0
 
+    # Require continuous horizontal line segments so bold text titles (whose short strokes
+    # sum vertically/horizontally) never masquerade as 5-line musical staves.
+    line_v = horiz_line_mask.copy()
+    line_v[1:, :] |= horiz_line_mask[:-1, :]
+    line_v[:-1, :] |= horiz_line_mask[1:, :]
+    kw = max(12, int(round(sw * 0.032)))
+    hpad = kw // 2
+    hp = np.pad(line_v.astype(np.int32), ((0, 0), (hpad, kw - 1 - hpad)), mode="constant")
+    hcs = np.hstack([np.zeros((sh, 1), dtype=np.int32), np.cumsum(hp, axis=1)])
+    cont_line_mask = (hcs[:, kw : kw + sw] - hcs[:, :sw]) >= int(kw * 0.85)
+
     # Trim extreme left/right 4% page borders to ignore scanner edges
     mx = max(2, int(sw * 0.04))
-    row_line_density = horiz_line_mask[:, mx : sw - mx].mean(axis=1)
+    row_line_density = cont_line_mask[:, mx : sw - mx].mean(axis=1)
 
-    # Rows belonging to a 5-line staff have strong horizontal line coverage (>22% of width)
+    # Rows belonging to a 5-line staff have strong continuous horizontal line coverage (>22% of width)
     active_rows = row_line_density > 0.22
-    if active_rows.sum() < expected_systems * 3:
-        active_rows = row_line_density > max(0.12, float(np.percentile(row_line_density, 82)))
+    if active_rows.sum() < expected_systems * 10:
+        active_rows = row_line_density > 0.14
 
-    # Group nearby staff-line rows into individual 5-line staves (bridging inter-line space ~1.2% H)
+    # Group nearby staff-line rows into individual 5-line staves (bridging inter-line space ~1.5% H)
     staff_gap = max(3, int(round(sh * 0.015)))
-    min_staff_h = max(4, int(round(sh * 0.012)))
-    staves: list[tuple[int, int]] = []
+    min_staff_h = max(7, int(round(sh * 0.013)))
+    min_active_rows = max(5, int(round(sh * 0.008)))
+    raw_clusters: list[tuple[int, int]] = []
     in_s = False
     s0 = 0
     last_y = 0
@@ -249,11 +261,22 @@ def _detect_page_systems(
                 s0 = y
             last_y = y
         elif in_s and (y - last_y) > staff_gap:
-            if (last_y - s0 + 1) >= min_staff_h:
-                staves.append((s0, last_y))
+            raw_clusters.append((s0, last_y))
             in_s = False
-    if in_s and (last_y - s0 + 1) >= min_staff_h:
-        staves.append((s0, last_y))
+    if in_s:
+        raw_clusters.append((s0, last_y))
+
+    # Reject narrow header rules, top watermarks, 8va brackets, and isolated single horizontal lines
+    staves: list[tuple[int, int]] = []
+    for c0, c1 in raw_clusters:
+        ch = c1 - c0 + 1
+        act = int(active_rows[c0 : c1 + 1].sum())
+        max_d = float(row_line_density[c0 : c1 + 1].max())
+        col_hits = cont_line_mask[c0 : c1 + 1, :].sum(axis=0)
+        xs = np.where(col_hits >= 2)[0]
+        span_ratio = ((int(xs[-1]) - int(xs[0])) / float(sw)) if len(xs) >= 2 else 0.0
+        if ch >= min_staff_h and act >= min_active_rows and max_d >= 0.24 and span_ratio >= 0.28:
+            staves.append((c0, c1))
 
     # Group staves into `expected_systems` grand-staff systems
     systems_y: list[tuple[int, int]] = []
@@ -270,7 +293,7 @@ def _detect_page_systems(
                 # Prefer merging pairs that don't create an absurdly tall cluster
                 gap = clusters[i + 1][0] - clusters[i][1]
                 merged_span = clusters[i + 1][1] - clusters[i][0]
-                penalty = gap + (merged_span * 0.35)
+                penalty = gap + (merged_span * 0.55)
                 if penalty < best_gap:
                     best_gap = penalty
                     best_i = i
@@ -289,13 +312,15 @@ def _detect_page_systems(
             y_b = int(round(top_y + (k + 1) * step - step * 0.08))
             systems_y.append((max(0, y_a), min(sh - 1, max(y_a + 6, y_b))))
 
-    # Measure horizontal [x0, x1] per system from horizontal staff-line extent + vertical padding
+    # Measure horizontal [x0, x1] per system from continuous staff-line extent + vertical padding
     results: list[tuple[float, float, float, float]] = []
     for sy0, sy1 in systems_y:
         band_h = max(sy1 - sy0, 8)
-        sub_lines = horiz_line_mask[sy0 : sy1 + 1, :]
+        sub_lines = cont_line_mask[sy0 : sy1 + 1, :]
         col_hits = sub_lines.sum(axis=0)
         xs = np.where(col_hits >= max(2, band_h // 18))[0]
+        if len(xs) < 10:
+            xs = np.where(horiz_line_mask[sy0 : sy1 + 1, :].sum(axis=0) >= max(2, band_h // 18))[0]
         if len(xs) < 10:
             dark_cols = (arr[sy0 : sy1 + 1, :] < 185).sum(axis=0)
             xs = np.where(dark_cols >= 2)[0]

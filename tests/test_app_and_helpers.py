@@ -376,7 +376,7 @@ class TestPianoAIBackend(unittest.TestCase):
         self.assertIn('id="roll-volume"', html)
         self.assertIn("./piano_roll.js?v=20261201g", app_js)
         self.assertIn("./sheet_view.js?v=20261201c", app_js)
-        self.assertIn("/static/js/app.js?v=20261202c", html)
+        self.assertIn("/static/js/app.js?v=20261202d", html)
         self.assertIn("/static/styles.css?v=20261202c", html)
         self.assertIn('id="side-rail"', html)
         self.assertIn('id="rail-active-pill"', html)
@@ -792,6 +792,55 @@ if (ctrl.mode !== "engraved") throw new Error("Expected auto engraved mode when 
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"Node sheet_view probe failed:\n{proc.stderr}\n{proc.stdout}")
+
+    def test_sheet_layout_ignores_bold_title_and_header_watermarks(self):
+        import numpy as np
+        from PIL import ImageDraw
+        from src.omr.sheet_layout import _detect_page_systems
+
+        w, h = 640, 900
+        img = Image.new("L", (w, h), 255)
+        draw = ImageDraw.Draw(img)
+
+        # 1) Top MuseScore-style thin watermark banner + horizontal header underline
+        for x in range(60, 560, 12):
+            draw.rectangle([x, 12, x + 8, 16], fill=95)
+        draw.line([(70, 86), (570, 86)], fill=50, width=2)
+
+        # 2) Simulated bold sheet title ("Đừng làm trái tim anh đau") across center width
+        for x in range(130, 505, 16):
+            # Vertical letter stems + horizontal crossbars that used to trigger row_line_density > 0.22
+            draw.rectangle([x, 46, x + 3, 70], fill=15)
+            draw.rectangle([x, 46, x + 11, 50], fill=15)
+            draw.rectangle([x, 57, x + 10, 60], fill=15)
+            draw.rectangle([x, 66, x + 11, 70], fill=15)
+
+        # 3) Two genuine 5-line grand-staff piano systems (with typical ledger/note clutter)
+        for sys_idx, base_y in enumerate((140, 290)):
+            x_left = 75 if sys_idx == 0 else 50
+            x_right = 590
+            for staff_off in (0, 52):
+                for line_k in range(5):
+                    ly = base_y + staff_off + line_k * 6
+                    draw.line([(x_left, ly), (x_right, ly)], fill=35, width=1)
+            # Grand-staff barlines and sample chords
+            for bx in (x_left, (x_left + x_right) // 2, x_right):
+                draw.line([(bx, base_y), (bx, base_y + 76)], fill=30, width=2)
+            for nx in range(x_left + 40, x_right - 20, 48):
+                draw.ellipse([nx - 4, base_y + 8, nx + 4, base_y + 15], fill=20)
+                draw.line([(nx + 4, base_y + 12), (nx + 4, base_y + 32)], fill=20, width=1)
+
+        gray = np.asarray(img, dtype=np.uint8)
+        boxes = _detect_page_systems(gray, expected_systems=2)
+        self.assertEqual(len(boxes), 2)
+
+        # Neither system box may cover the title (y < 0.11) or merge the two systems together
+        self.assertGreater(boxes[0][1], 0.12)
+        self.assertLess(boxes[0][3], 0.28)
+        self.assertGreater(boxes[1][1], 0.29)
+        self.assertLess(boxes[1][3], 0.45)
+        self.assertLess(boxes[0][0], 0.15)
+        self.assertGreater(boxes[0][2], 0.88)
 
 
 if __name__ == "__main__":

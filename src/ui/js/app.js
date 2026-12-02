@@ -38,6 +38,7 @@ const state = {
   historyQuery: "",
   activeChatSessionId: "",
   editingHistoryId: null,
+  thumbVersion: Date.now(),
 };
 
 const el = (id) => document.getElementById(id);
@@ -1947,6 +1948,9 @@ async function ensureLibraryLoaded({ forceSync = false } = {}) {
     const res = await fetch(url, { method: forceSync ? "POST" : "GET" });
     if (!res.ok) throw new Error(`Không tải được kho nhạc (${res.status})`);
     const data = await res.json();
+    if (forceSync) {
+      state.thumbVersion = Date.now();
+    }
     state.librarySongs = Array.isArray(data.songs) ? data.songs : [];
     if (dom.marketCountBadge) {
       dom.marketCountBadge.textContent = String(state.librarySongs.length);
@@ -2044,7 +2048,8 @@ function renderMarketGrid() {
       const ctaLabel = opening
         ? `<span class="spinner spinner-xs"></span><span>Đang mở bài...</span>`
         : "▶ Tập ngay";
-      const thumbUrl = `/api/library/${encodeURIComponent(s.song_id)}/thumbnail`;
+      const v = encodeURIComponent(state.thumbVersion || s.score_mtime || 1);
+      const thumbUrl = `/api/library/${encodeURIComponent(s.song_id)}/thumbnail?v=${v}`;
       return `
         <article class="market-card ${opening ? "is-opening" : ""}" data-song-id="${escapeHtml(s.song_id)}" tabindex="0">
           <div class="market-card-cover">

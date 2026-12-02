@@ -205,6 +205,32 @@ def _humanize_slug(slug: str) -> str:
     return " ".join(w.capitalize() for w in cleaned.split()) or slug
 
 
+_PLACEHOLDER_TITLE_RE = re.compile(
+    r"^(?:untitled(?:\s+score)?(?:\s*\(\d+\)|\s+\d+)?|bản\s+nhạc\s+không\s+tên|music21\s+fragment|score|title|song\s+title)$",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_CREATOR_RE = re.compile(
+    r"^(?:composer\s*/\s*arranger|composer|arranger|tác\s+giả\s*/\s*người\s+biên\s+soạn|nhạc\s+sĩ\s*/\s*người\s+chuyển\s+soạn|music21|unknown|lyricist|subtitle|none|n\s*/\s*a)$",
+    re.IGNORECASE,
+)
+
+
+def sanitize_score_title(raw_title: str | None) -> str:
+    """Return a clean score title or empty string if the XML metadata is a default placeholder."""
+    cleaned = " ".join((raw_title or "").split()).strip()
+    if not cleaned or _PLACEHOLDER_TITLE_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
+def sanitize_score_composer(raw_composer: str | None) -> str:
+    """Return a clean composer/arranger label or empty string if it is a default placeholder."""
+    cleaned = " ".join((raw_composer or "").split()).strip()
+    if not cleaned or _PLACEHOLDER_CREATOR_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
 def _find_benchmark_folder_files(folder_path: str) -> tuple[str | None, str | None]:
     """Return (ground_truth_score_path, pdf_path_or_none) inside a benchmark song folder."""
     if not os.path.isdir(folder_path):
@@ -243,14 +269,22 @@ def analyze_score_xml_fast(score_path: str, song_id: str) -> dict[str, Any]:
     """
     root = _load_xml_root(score_path)
     xml_title = (
-        (root.findtext(".//work/work-title") or "").strip()
-        or (root.findtext(".//movement-title") or "").strip()
+        sanitize_score_title(root.findtext(".//work/work-title"))
+        or sanitize_score_title(root.findtext(".//movement-title"))
     )
+    if not xml_title:
+        for credit_el in root.findall(".//credit"):
+            if (credit_el.attrib.get("credit-type") or "").strip().lower() == "title":
+                credit_txt = " ".join((w.text or "") for w in credit_el.findall(".//credit-words"))
+                xml_title = sanitize_score_title(credit_txt)
+                if xml_title:
+                    break
     xml_composer = ""
     for creator in root.findall(".//identification/creator"):
         if (creator.attrib.get("type") or "composer").lower() in ("composer", "lyricist", "arranger", ""):
-            if (creator.text or "").strip():
-                xml_composer = (creator.text or "").strip()
+            candidate = sanitize_score_composer(creator.text)
+            if candidate:
+                xml_composer = candidate
                 break
 
     parts = root.findall(".//part")
@@ -453,15 +487,10 @@ def analyze_score_xml_fast(score_path: str, song_id: str) -> dict[str, Any]:
         lh_style_short = "Đệm nhẹ nhàng"
 
     curated = _CURATED_SONG_META.get(song_id, {})
-    clean_xml_title = (
-        xml_title
-        if xml_title and xml_title.lower() not in ("untitled", "music21 fragment", "score")
-        else ""
-    )
 
     return {
         "song_id": song_id,
-        "title": curated.get("title") or clean_xml_title or _humanize_slug(song_id),
+        "title": curated.get("title") or xml_title or _humanize_slug(song_id),
         "artist": curated.get("artist") or xml_composer or "Piano Arrangement",
         "genre": curated.get("genre") or "Piano Solo",
         "mood": curated.get("mood") or "Giai điệu piano truyền cảm, phù hợp luyện tập",
@@ -521,6 +550,8 @@ def sync_library_catalog(
             cached
             and cached.get("score_relpath") == rel_score
             and cached.get("score_mtime") == score_mtime
+            and sanitize_score_title(cached.get("title"))
+            and sanitize_score_composer(cached.get("artist"))
         ):
             cached["pdf_relpath"] = rel_pdf
             cached["has_pdf"] = bool(rel_pdf)
@@ -568,7 +599,13 @@ def load_library_catalog(
                 data = json.load(fh)
             songs = data.get("songs")
             if isinstance(songs, list) and songs:
-                return songs
+                has_stale = any(
+                    not sanitize_score_title(s.get("title"))
+                    or not sanitize_score_composer(s.get("artist"))
+                    for s in songs
+                )
+                if not has_stale or not os.path.isdir(benchmark_dir):
+                    return songs
         except Exception:
             pass
     res = sync_library_catalog(benchmark_dir=benchmark_dir, catalog_path=catalog_path, force_rescan=False)
@@ -614,76 +651,80 @@ def _draw_placeholder_sheet_thumbnail(dst_path: str) -> str:
     return dst_path
 
 
+_GENERATED_PNG_MARKERS = (
+    "oemer",
+    "teaser",
+    "audiveris",
+    "homr",
+    "debug",
+    "mask",
+    "binar",
+    "preprocess",
+    "enhanced",
+)
+
+
+def _is_clean_page1_png(filename: str) -> bool:
+    """Return True only for raw page-1 PNG renders, excluding OMR/post-processed artifacts."""
+    low = filename.lower()
+    if not low.endswith(".png"):
+        return False
+    stem = os.path.splitext(low)[0]
+    if any(marker in stem for marker in _GENERATED_PNG_MARKERS):
+        return False
+    return bool(re.search(r"(?:^|[_-])(p0*1|page[_-]?0*1|page[_-]?0)$", stem))
+
+
 def ensure_song_thumbnail(
     song: dict[str, Any],
     thumb_dir: str = THUMBNAIL_DIR,
 ) -> str:
     """
     Return path to a cached PNG cover thumbnail for `song` (rendered from page 1 of its PDF,
-    or existing page-1 PNG in its folder, or a clean staff-paper fallback).
+    falling back to clean raw page-1 PNGs in its folder, or a clean staff-paper fallback).
     """
     song_id = str(song["song_id"])
     os.makedirs(thumb_dir, exist_ok=True)
     dst_thumb = os.path.join(thumb_dir, f"{song_id}.png")
-    if os.path.isfile(dst_thumb) and os.path.getsize(dst_thumb) > 200:
-        return dst_thumb
 
     pdf_rel = song.get("pdf_relpath")
-    if pdf_rel:
-        abs_pdf = os.path.join(PROJECT_ROOT, pdf_rel)
-        if os.path.isfile(abs_pdf):
-            # Render ONLY Page 1 fast when PyMuPDF or pypdfium2 is available
-            try:
-                import fitz  # type: ignore
+    abs_pdf = os.path.join(PROJECT_ROOT, pdf_rel) if pdf_rel else ""
+    has_pdf_file = bool(abs_pdf and os.path.isfile(abs_pdf))
 
-                if hasattr(fitz, "open"):
-                    doc = fitz.open(abs_pdf)
-                    try:
-                        if len(doc) > 0:
-                            pix = doc[0].get_pixmap(dpi=105)
-                            pix.save(dst_thumb)
-                            return dst_thumb
-                    finally:
-                        doc.close()
-            except Exception:
-                pass
+    if os.path.isfile(dst_thumb) and os.path.getsize(dst_thumb) > 200:
+        if not has_pdf_file or os.path.getmtime(dst_thumb) >= os.path.getmtime(abs_pdf):
+            return dst_thumb
 
-            try:
-                import pypdfium2 as pdfium  # type: ignore
+    if has_pdf_file:
+        try:
+            from src.omr.pdf_utils import render_pdf_to_pngs
+            import tempfile
 
-                doc = pdfium.PdfDocument(abs_pdf)
-                try:
-                    if len(doc) > 0:
-                        pil_im = doc[0].render(scale=105.0 / 72.0).to_pil().convert("RGB")
-                        pil_im.save(dst_thumb, format="PNG")
-                        return dst_thumb
-                finally:
-                    doc.close()
-            except Exception:
-                pass
-
-            # Check if a pre-rendered page-1 PNG exists in the benchmark folder
-            folder = os.path.dirname(abs_pdf)
-            for fname in sorted(os.listdir(folder)):
-                if fname.lower().endswith(".png") and ("_p1" in fname.lower() or "page_0" in fname.lower()):
-                    src_png = os.path.join(folder, fname)
-                    with Image.open(src_png) as im:
-                        im.convert("RGB").thumbnail((520, 720))
-                        im.save(dst_thumb, format="PNG")
+            with tempfile.TemporaryDirectory() as tmp_d:
+                rendered = render_pdf_to_pngs(abs_pdf, tmp_d, song_id, dpi=105, max_pages=1)
+                if rendered and os.path.isfile(rendered[0]):
+                    with Image.open(rendered[0]) as im:
+                        rgb = im.convert("RGB")
+                        rgb.save(dst_thumb, format="PNG")
                     return dst_thumb
+        except Exception:
+            pass
 
-            try:
-                from src.omr.pdf_utils import render_pdf_to_pngs
-                import shutil
-                import tempfile
+    fallback_folder = ""
+    if has_pdf_file:
+        fallback_folder = os.path.dirname(abs_pdf)
+    elif song.get("score_relpath"):
+        fallback_folder = os.path.dirname(os.path.join(PROJECT_ROOT, str(song["score_relpath"])))
 
-                with tempfile.TemporaryDirectory() as tmp_d:
-                    rendered = render_pdf_to_pngs(abs_pdf, tmp_d, song_id, dpi=105)
-                    if rendered and os.path.isfile(rendered[0]):
-                        shutil.copy2(rendered[0], dst_thumb)
-                        return dst_thumb
-            except Exception:
-                pass
+    if fallback_folder and os.path.isdir(fallback_folder):
+        for fname in sorted(os.listdir(fallback_folder)):
+            if _is_clean_page1_png(fname):
+                src_png = os.path.join(fallback_folder, fname)
+                with Image.open(src_png) as im:
+                    rgb = im.convert("RGB")
+                    rgb.thumbnail((900, 1280))
+                    rgb.save(dst_thumb, format="PNG")
+                return dst_thumb
 
     return _draw_placeholder_sheet_thumbnail(dst_thumb)
 

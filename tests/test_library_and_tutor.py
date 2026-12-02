@@ -24,6 +24,11 @@ from src.rag.chatbot import (
 from src.library.catalog import (
     LIBRARY_QDRANT_COLLECTION,
     LibraryCatalogRetriever,
+    _is_clean_page1_png,
+    ensure_song_thumbnail,
+    load_library_catalog,
+    sanitize_score_composer,
+    sanitize_score_title,
     sync_library_catalog,
 )
 
@@ -347,6 +352,138 @@ class TestSongLibraryAndCatalogTutor(unittest.TestCase):
         streamed = "".join(chain2.stream({"input": "Gợi ý bài cho người mới", "history": "", "library_context": ""}))
         self.assertFalse(contains_cjk(streamed))
         self.assertIn("Vết Mưa", streamed)
+
+    def test_placeholder_titles_and_composers_are_sanitized(self):
+        self.assertEqual(sanitize_score_title("Untitled score"), "")
+        self.assertEqual(sanitize_score_title("  untitled   SCORE (2) "), "")
+        self.assertEqual(sanitize_score_title("Bản nhạc không tên"), "")
+        self.assertEqual(sanitize_score_title("Music21 Fragment"), "")
+        self.assertEqual(sanitize_score_title("Hồng Chiêu Nguyện"), "Hồng Chiêu Nguyện")
+
+        self.assertEqual(sanitize_score_composer("Composer / arranger"), "")
+        self.assertEqual(sanitize_score_composer("Music21"), "")
+        self.assertEqual(sanitize_score_composer("Vũ Cát Tường \n"), "Vũ Cát Tường")
+
+        minimal_mxl_tpl = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <work><work-title>{work_title}</work-title></work>
+  {movement}
+  <identification>
+    <creator type="composer">{composer}</creator>
+  </identification>
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+      </attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"""
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            bench_dir = os.path.join(tmp_d, "benchmark")
+            cat_json = os.path.join(tmp_d, "catalog.json")
+
+            song_a = os.path.join(bench_dir, "my_new_ballad")
+            os.makedirs(song_a, exist_ok=True)
+            xml_a = os.path.join(song_a, "my-new-ballad.musicxml")
+            with open(xml_a, "w", encoding="utf-8") as fh:
+                fh.write(minimal_mxl_tpl.format(work_title="Untitled score", movement="", composer="Composer / arranger"))
+
+            song_b = os.path.join(bench_dir, "nocturne_study")
+            os.makedirs(song_b, exist_ok=True)
+            xml_b = os.path.join(song_b, "nocturne-study.musicxml")
+            with open(xml_b, "w", encoding="utf-8") as fh:
+                fh.write(
+                    minimal_mxl_tpl.format(
+                        work_title="Bản nhạc không tên",
+                        movement="<movement-title>Real Nocturne</movement-title>",
+                        composer="Music21",
+                    )
+                )
+
+            res = sync_library_catalog(benchmark_dir=bench_dir, catalog_path=cat_json, force_rescan=False)
+            by_id = {s["song_id"]: s for s in res["songs"]}
+            self.assertEqual(by_id["my_new_ballad"]["title"], "My New Ballad")
+            self.assertEqual(by_id["my_new_ballad"]["artist"], "Piano Arrangement")
+            self.assertEqual(by_id["nocturne_study"]["title"], "Real Nocturne")
+            self.assertEqual(by_id["nocturne_study"]["artist"], "Piano Arrangement")
+
+            # Simulate an older stale catalog.json with "Untitled score" -> incremental sync & load self-heal
+            with open(cat_json, encoding="utf-8") as fh:
+                stale = json.load(fh)
+            for item in stale["songs"]:
+                if item["song_id"] == "my_new_ballad":
+                    item["title"] = "Untitled score"
+                    item["artist"] = "Composer / arranger"
+            with open(cat_json, "w", encoding="utf-8") as fh:
+                json.dump(stale, fh, ensure_ascii=False)
+
+            healed = load_library_catalog(benchmark_dir=bench_dir, catalog_path=cat_json)
+            healed_a = next(s for s in healed if s["song_id"] == "my_new_ballad")
+            self.assertEqual(healed_a["title"], "My New Ballad")
+            self.assertEqual(healed_a["artist"], "Piano Arrangement")
+
+        full_res = sync_library_catalog(force_rescan=True)
+        for song in full_res["songs"]:
+            self.assertTrue(sanitize_score_title(song["title"]), f"Placeholder title leaked for {song['song_id']}: {song['title']}")
+            self.assertTrue(sanitize_score_composer(song["artist"]), f"Placeholder artist leaked for {song['song_id']}: {song['artist']}")
+
+    def test_thumbnail_prefers_pdf_and_ignores_postprocessed_pngs(self):
+        from PIL import Image
+
+        self.assertTrue(_is_clean_page1_png("song_p1.png"))
+        self.assertTrue(_is_clean_page1_png("page_0.png"))
+        self.assertTrue(_is_clean_page1_png("page_1.png"))
+        self.assertFalse(_is_clean_page1_png("buong-doi-tay-nhau-ra_p1_oemer_teaser.png"))
+        self.assertFalse(_is_clean_page1_png("cause-i-love-you_p1_audiveris_debug.png"))
+        self.assertFalse(_is_clean_page1_png("song_p10.png"))
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            song_dir = os.path.join(tmp_d, "bench", "demo_song")
+            thumb_dir = os.path.join(tmp_d, "thumbs")
+            os.makedirs(song_dir, exist_ok=True)
+            pdf_file = os.path.join(song_dir, "demo.pdf")
+            with open(pdf_file, "wb") as fh:
+                fh.write(b"%PDF-1.4\n")
+            teaser_png = os.path.join(song_dir, "demo_p1_oemer_teaser.png")
+            Image.new("RGB", (1600, 2100), (255, 0, 128)).save(teaser_png)
+
+            # When PDF rendering succeeds, PDF page 1 MUST win over any PNG in folder
+            seen_max_pages = []
+
+            def _fake_render_pdf(pdf_path, out_dir, stem, dpi=200, max_pages=None):
+                seen_max_pages.append(max_pages)
+                out_p = os.path.join(out_dir, f"{stem}_p1.png")
+                Image.new("RGB", (880, 1180), (250, 250, 250)).save(out_p)
+                return [out_p]
+
+            song_rec = {"song_id": "demo_song", "pdf_relpath": pdf_file}
+            with patch("src.omr.pdf_utils.render_pdf_to_pngs", side_effect=_fake_render_pdf):
+                out_thumb = ensure_song_thumbnail(song_rec, thumb_dir=thumb_dir)
+            self.assertEqual(seen_max_pages, [1])
+            with Image.open(out_thumb) as im:
+                self.assertEqual(im.getpixel((10, 10)), (250, 250, 250))
+
+            # If PDF rendering fails, *_oemer_teaser.png must still be ignored; only clean *_p1.png is picked & resized
+            os.remove(out_thumb)
+            clean_p1 = os.path.join(song_dir, "demo_p1.png")
+            Image.new("RGB", (1800, 2400), (240, 248, 255)).save(clean_p1)
+            with patch("src.omr.pdf_utils.render_pdf_to_pngs", side_effect=RuntimeError("no pdf engine")):
+                out_thumb2 = ensure_song_thumbnail(song_rec, thumb_dir=thumb_dir)
+            with Image.open(out_thumb2) as im2:
+                self.assertLessEqual(max(im2.size), 1280)
+                self.assertEqual(im2.getpixel((10, 10)), (240, 248, 255))
+
+        for sid in ("buong_doi_tay_nhau_ra", "cause_i_love_you"):
+            resp = asyncio.run(get_library_song_thumbnail(sid))
+            self.assertEqual(resp.headers.get("cache-control"), "no-cache")
+            with Image.open(resp.path) as im_real:
+                self.assertLessEqual(max(im_real.size), 1300)
 
 
 if __name__ == "__main__":

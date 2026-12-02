@@ -892,7 +892,7 @@ async def get_library_song_thumbnail(song_id: str):
     return FileResponse(
         thumb_path,
         media_type="image/png",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": "no-cache"},
     )
 
 

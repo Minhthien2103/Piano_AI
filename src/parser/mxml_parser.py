@@ -5,6 +5,8 @@ from typing import Any
 
 import music21
 
+from src.library.catalog import sanitize_score_composer, sanitize_score_title
+
 
 def _format_pitch_label(pitch: music21.pitch.Pitch) -> str:
     """Format music21 Pitch cleanly for LLM & UI readability (e.g. 'B-3' -> 'Bb3')."""
@@ -155,14 +157,12 @@ class MusicXMLParser:
             score = self.parse_score(file_path)
 
         title = (
-            score.metadata.title
-            if (score.metadata and score.metadata.title and score.metadata.title != "Music21 Fragment")
-            else os.path.splitext(os.path.basename(file_path))[0]
+            sanitize_score_title(score.metadata.title if score.metadata else None)
+            or os.path.splitext(os.path.basename(file_path))[0]
         )
         composer = (
-            score.metadata.composer
-            if (score.metadata and score.metadata.composer)
-            else "Unknown"
+            sanitize_score_composer(score.metadata.composer if score.metadata else None)
+            or "Unknown"
         )
 
         # Global defaults tracked chronologically across parts
