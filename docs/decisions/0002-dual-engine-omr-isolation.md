@@ -38,5 +38,5 @@ Tradeoffs:
 
 ## Follow-Up
 
-- Make `oemer_env` / Conda paths configurable via environment variables instead of hardcoded `C:\Users\Lenovo\anaconda3\...`.
+- Resolve `homr_env` / Conda paths portably via environment variables and Conda prefix discovery in `src/config.py` (completed).
 - Fix multi-page `measure.number` renumbering in `OemerRunner` and `AudiverisRunner`.

@@ -7,9 +7,10 @@ Local Windows development and execution for the FastAPI web server (`src/app/mai
 ## Prerequisites
 
 1. **Main Conda Environment (`project`):**
-   - Launcher in [`../Piano_AI.bat`](../Piano_AI.bat): `C:\Users\Lenovo\anaconda3\envs\project\python.exe`.
-   - Install/update dependencies from [`../requirements.txt`](../requirements.txt):
+   - Portable launcher in [`../Piano_AI.bat`](../Piano_AI.bat) (auto-detects Conda `project` env or `PIANO_AI_PYTHON`).
+   - Install/update dependencies from [`../requirements.txt`](../requirements.txt) (`Python 3.11` recommended):
      ```powershell
+     conda create -n project python=3.11 -y
      conda activate project
      pip install -r requirements.txt
      ```
@@ -17,7 +18,7 @@ Local Windows development and execution for the FastAPI web server (`src/app/mai
      - `ffmpeg`: required by `pydub.AudioSegment` when converting `.mp3`/`.m4a`/`.mp4`/`.ogg`/`.flac`/`.webm` browser mic recordings to `.wav`.
 
 2. **Isolated OMR Conda Environment (`homr_env`) — Default AI GPU Mode:**
-   - Configured in [`../src/config.py`](../src/config.py) (`PIANO_AI_HOMR_ENV_DIR`, default `C:\Users\Lenovo\anaconda3\envs\homr_env`).
+   - Configured in [`../src/config.py`](../src/config.py) (auto-detected sibling `homr_env`, overridable via `PIANO_AI_HOMR_ENV_DIR` / `PIANO_AI_HOMR_EXE`).
    - Stack: Python 3.11, `homr[cuda]`, `onnxruntime-gpu`, `pypdfium2` (see [`../setup_homr.bat`](../setup_homr.bat)).
 
 3. **Audiveris CLI — Fast CPU Mode:**
@@ -49,9 +50,9 @@ Local Windows development and execution for the FastAPI web server (`src/app/mai
 - **Default Endpoint:** `http://127.0.0.1:8000` (configurable via `PIANO_AI_HOST` and `PIANO_AI_PORT`).
 - **Writable State During Operation:**
   - `data/piano_sheet/benchmark/`: Benchmark suites (`<song>/` containing Ground Truth `.musicxml`/`.mxl`, source PDF/images, and cached OMR predictions).
-  - `data/piano_sheet/raw_musicxml/`: MusicXML files uploaded directly or exported by `AudiverisRunner` / `OemerRunner`.
+  - `data/piano_sheet/raw_musicxml/`: MusicXML files uploaded directly or exported by `HomrRunner` / `AudiverisRunner`.
   - OS temp directory (`tempfile`): intermediate page PNGs, merged PDFs, and converted `.wav` clips (deleted on request completion).
-  - Qdrant vector store runs in `:memory:` per score session (`src/rag/embeddings.py`).
+  - Qdrant vector store runs in `:memory:` per score session (`src/rag/embeddings.py`) and for `song_library_catalog` (`src/library/catalog.py`).
 
 ## Readiness
 
@@ -67,9 +68,9 @@ Local Windows development and execution for the FastAPI web server (`src/app/mai
 
 ## Interface
 
-- **Workspace Stage (Left):** Upload PDF / Images / MusicXML → inspect Summary Metrics, HiDPI 88-key Piano Roll (`Play`, `Reset`, `BPM`, scrubber), and Practice Verification (`Record Mic` via Web `MediaRecorder` or upload audio/video; click detected measure to seek Piano Roll and highlight keys).
-- **Side Panel (Right, collapsible):** Switch between `Gia sư AI` (multi-turn RAG chat) and `Phân tích & Lịch tập` (6-metric breakdown, clickable hardest measures, multi-day practice plan).
-- **Topbar Actions:** Active Score Pill with `×` reset (`DELETE /api/score/{session_id}`), `Đổi bản nhạc`, `MusicXML` download, `Models` registry modal (`GET /api/models`), Light/Dark toggle, and Side Panel toggle.
+- **Workspace Stage:** Switch between `Kho bản nhạc` (Song Library storefront with incremental `Cập nhật kho` scanner) and active Studio (Metrics strip, HiDPI 88-key Piano Roll with `Play`/`Reset`/`BPM`/Volume, and Practice Verification via `Record Mic` or audio upload with `Cả 2 tay`, `Đệm tự do · Cover`, `Tay phải`, `Tay trái`).
+- **Right Side Panel (collapsible & resizable):** Switch via the vertical icon rail between `Gia sư AI` (multi-turn score RAG + library suggestions), `Bản nhạc` (60fps beat-synced `Ảnh gốc` + OSMD `Khuông nhạc số` with click-to-seek), and `Phân tích & Lịch tập`.
+- **Left Sidebar & Topbar Actions:** SQLite-backed session history (`Lịch sử`, rename/pin/restore), header `Sound` + GT demo selector, `Models` registry modal (`GET /api/models`), Light/Dark toggle, and MusicXML export.
 
 ## Ownership And Cleanup
 

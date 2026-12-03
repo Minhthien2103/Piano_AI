@@ -4,6 +4,7 @@ Override via environment variables when testing alternative models or paths.
 """
 
 import os
+import sys
 
 # --- Directories ---
 DATA_DIR = os.getenv("PIANO_AI_DATA_DIR", "data")
@@ -23,13 +24,40 @@ OMR_AUDIVERIS_BIN = os.getenv(
     AUDIVERIS_DEFAULT_WIN if os.path.exists(AUDIVERIS_DEFAULT_WIN) else "Audiveris",
 )
 
+def _resolve_default_homr_env_dir() -> str:
+    """Locate the isolated `homr_env` directory relative to the active Conda/Python prefix."""
+    conda_prefix = os.getenv("CONDA_PREFIX") or os.path.dirname(sys.executable)
+    envs_root = os.path.dirname(conda_prefix)
+    if os.path.basename(envs_root).lower() == "envs":
+        candidate = os.path.join(envs_root, "homr_env")
+        if os.path.isdir(candidate):
+            return candidate
+    for root_base in (
+        os.path.expanduser("~"),
+        os.getenv("LOCALAPPDATA", ""),
+        os.getenv("ProgramData", ""),
+    ):
+        if not root_base:
+            continue
+        for distro in ("anaconda3", "miniconda3", "miniforge3", "mambaforge"):
+            candidate = os.path.join(root_base, distro, "envs", "homr_env")
+            if os.path.isdir(candidate):
+                return candidate
+    return os.path.join(os.path.expanduser("~"), "anaconda3", "envs", "homr_env")
+
+
 OMR_HOMR_ENV_DIR = os.getenv(
     "PIANO_AI_HOMR_ENV_DIR",
-    r"C:\Users\Lenovo\anaconda3\envs\homr_env",
+    _resolve_default_homr_env_dir(),
+)
+_HOMR_BIN_REL = (
+    os.path.join("Scripts", "homr.exe")
+    if os.name == "nt"
+    else os.path.join("bin", "homr")
 )
 OMR_HOMR_EXE = os.getenv(
     "PIANO_AI_HOMR_EXE",
-    os.path.join(OMR_HOMR_ENV_DIR, "Scripts", "homr.exe"),
+    os.path.join(OMR_HOMR_ENV_DIR, _HOMR_BIN_REL),
 )
 
 # --- Stage 2: RAG Embeddings & LLM Tutor ---
