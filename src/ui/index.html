@@ -1,0 +1,864 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="light">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pianora</title>
+  <link rel="icon" type="image/png" href="/static/assets/app_icon.png" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("piano_ai_theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var theme = saved === "dark" || saved === "light" ? saved : (prefersDark ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261202c" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js" defer></script>
+</head>
+
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-toggle-sidebar" class="btn-icon active" type="button" title="Đóng / mở thanh lịch sử" aria-label="Đóng / mở thanh lịch sử bên trái" aria-expanded="true">
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.8" y="2.5" width="12.4" height="11" rx="1.8" stroke="currentColor" stroke-width="1.35" />
+            <line x1="6" y1="2.5" x2="6" y2="13.5" stroke="currentColor" stroke-width="1.35" />
+          </svg>
+        </button>
+
+        <button id="btn-brand-home" class="brand brand-btn" type="button" title="Về trang chủ Pianora" aria-label="Về trang chủ Pianora">
+          <svg class="icon-brand" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <rect x="2" y="3" width="16" height="14" rx="2.5" stroke="currentColor" stroke-width="1.5" />
+            <line x1="7.3" y1="3" x2="7.3" y2="17" stroke="currentColor" stroke-width="1.2" />
+            <line x1="12.7" y1="3" x2="12.7" y2="17" stroke="currentColor" stroke-width="1.2" />
+            <rect x="5.6" y="3" width="3.2" height="8.2" rx="0.6" fill="currentColor" />
+            <rect x="11.2" y="3" width="3.2" height="8.2" rx="0.6" fill="currentColor" />
+          </svg>
+          <span class="brand-name">Pianora</span>
+          <span class="brand-tag">Local Studio</span>
+        </button>
+
+        <button id="btn-open-market" class="btn btn-outline btn-sm market-nav-btn" type="button" title="Mở Kho Bản Nhạc có sẵn">
+          <svg class="icon-sm" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <rect x="2.2" y="2.5" width="5.8" height="5.8" rx="1.3" stroke="currentColor" stroke-width="1.4" />
+            <rect x="10" y="2.5" width="5.8" height="5.8" rx="1.3" stroke="currentColor" stroke-width="1.4" />
+            <rect x="2.2" y="10.2" width="5.8" height="5.8" rx="1.3" stroke="currentColor" stroke-width="1.4" />
+            <path d="M12.9 10.6v5m-2.5-2.5h5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+          </svg>
+          <span>Kho bản nhạc</span>
+          <span id="market-count-badge" class="market-count-badge tabular">21</span>
+        </button>
+
+        <!-- Active Score Pill (only visible when a score is loaded) -->
+        <div id="active-score-pill" class="score-pill hidden">
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 2.5h5.2L12.5 5.8v7.7a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.3" />
+            <path d="M9 2.5V6h3.5" stroke="currentColor" stroke-width="1.3" />
+          </svg>
+          <span id="active-score-name" class="score-pill-name"></span>
+          <span id="active-score-engine" class="score-pill-badge"></span>
+          <button id="btn-clear-score" class="pill-close" type="button" title="Đóng bản nhạc hiện tại">
+            <svg class="icon-xs" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M3.5 3.5l7 7M10.5 3.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-new-upload" class="btn btn-ghost btn-sm hidden" type="button">
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+          <span>Đổi bản nhạc</span>
+        </button>
+
+        <a id="btn-download-xml" class="btn btn-ghost btn-sm hidden" href="#" download>
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 2.8v7.2m0 0L5.3 7.3M8 10l2.7-2.7M3 12.8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>MusicXML</span>
+        </a>
+
+        <!-- Header Piano Sound Selector + Live Demo -->
+        <div id="sound-dropdown" class="model-dropdown sound-dropdown">
+          <button
+            id="sound-trigger"
+            class="model-trigger sound-trigger"
+            type="button"
+            aria-haspopup="listbox"
+            aria-expanded="false"
+            title="Chọn tiếng đàn Piano"
+          >
+            <span class="model-trigger-main">
+              <svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M6 12V4.2l7-1.4v7.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                <circle cx="4.3" cy="12" r="1.8" stroke="currentColor" stroke-width="1.35" />
+                <circle cx="11.3" cy="10.5" r="1.8" stroke="currentColor" stroke-width="1.35" />
+              </svg>
+              <span id="sound-selected-label">Splendid Grand</span>
+            </span>
+            <span class="model-trigger-meta">
+              <svg class="icon-xs model-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M4.2 6.2 8 10l3.8-3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+          </button>
+
+          <div id="sound-menu" class="model-menu sound-menu hidden" role="listbox" aria-label="Chọn tiếng đàn Piano">
+            <div class="sound-menu-head">
+              <span>Tiếng đàn Piano</span>
+              <small>Demo: Cause I Love You</small>
+            </div>
+
+            <div class="sound-option-row active" data-sound="splendid_grand" data-label="Splendid Grand" role="option" aria-selected="true" tabindex="0">
+              <div class="sound-option-info">
+                <div class="model-option-head">
+                  <span class="model-option-title">SplendidGrandPiano</span>
+                  <span class="model-badge model-badge-accent">smplr</span>
+                  <span class="sound-check" aria-hidden="true">✓</span>
+                </div>
+                <span class="model-option-desc">Steinway Grand trầm ấm, dày</span>
+              </div>
+              <button class="btn-sound-demo" type="button" data-demo-sound="splendid_grand" title="Nghe thử 2 dòng đầu Cause I Love You">
+                <span class="demo-icon" aria-hidden="true">▶</span>
+                <span class="demo-label">Demo</span>
+              </button>
+            </div>
+
+            <div class="sound-option-row" data-sound="bright_acoustic_piano" data-label="Bright Acoustic" role="option" aria-selected="false" tabindex="0">
+              <div class="sound-option-info">
+                <div class="model-option-head">
+                  <span class="model-option-title">bright_acoustic_piano</span>
+                  <span class="model-badge">SoundFont</span>
+                  <span class="sound-check" aria-hidden="true">✓</span>
+                </div>
+                <span class="model-option-desc">Âm sáng, rõ từng nốt</span>
+              </div>
+              <button class="btn-sound-demo" type="button" data-demo-sound="bright_acoustic_piano" title="Nghe thử 2 dòng đầu Cause I Love You">
+                <span class="demo-icon" aria-hidden="true">▶</span>
+                <span class="demo-label">Demo</span>
+              </button>
+            </div>
+
+            <div class="sound-option-row" data-sound="electric_piano" data-label="Electric Piano" role="option" aria-selected="false" tabindex="0">
+              <div class="sound-option-info">
+                <div class="model-option-head">
+                  <span class="model-option-title">ElectricPiano</span>
+                  <span class="model-badge">smplr · CP80</span>
+                  <span class="sound-check" aria-hidden="true">✓</span>
+                </div>
+                <span class="model-option-desc">Yamaha CP80 Electric Grand</span>
+              </div>
+              <button class="btn-sound-demo" type="button" data-demo-sound="electric_piano" title="Nghe thử 2 dòng đầu Cause I Love You">
+                <span class="demo-icon" aria-hidden="true">▶</span>
+                <span class="demo-label">Demo</span>
+              </button>
+            </div>
+
+            <div id="sound-demo-error" class="sound-demo-error hidden"></div>
+          </div>
+        </div>
+
+        <button id="btn-models-modal" class="btn btn-ghost btn-sm" type="button" title="Danh sách Model trong Pipeline">
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="2.2" y="2.5" width="11.6" height="3.2" rx="1" stroke="currentColor" stroke-width="1.3" />
+            <rect x="2.2" y="6.9" width="11.6" height="3.2" rx="1" stroke="currentColor" stroke-width="1.3" />
+            <rect x="2.2" y="11.3" width="11.6" height="2.2" rx="0.8" stroke="currentColor" stroke-width="1.3" />
+          </svg>
+          <span>Models</span>
+        </button>
+
+        <div class="topbar-divider"></div>
+
+        <button id="btn-toggle-theme" class="btn-icon" type="button" title="Chuyển giao diện Sáng / Tối" aria-label="Chuyển giao diện Sáng / Tối">
+          <svg class="icon-sm theme-icon-sun" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4" />
+            <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+          <svg class="icon-sm theme-icon-moon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+          </svg>
+        </button>
+
+        <button id="btn-toggle-panel" class="btn-icon active" type="button" title="Đóng / mở bảng Gia sư & Phân tích" aria-label="Đóng / mở panel bên phải">
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.8" stroke="currentColor" stroke-width="1.4" />
+            <line x1="10" y1="2.5" x2="10" y2="13.5" stroke="currentColor" stroke-width="1.4" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Region Gemini Workspace (Left History + Center Stage + Right Drawer) -->
+    <div id="workspace" class="workspace">
+      <!-- Left Collapsible History Sidebar -->
+      <aside id="left-sidebar" class="left-sidebar" aria-label="Lịch sử bản nhạc và hội thoại">
+        <div class="left-sidebar-inner">
+          <div class="left-sidebar-top">
+            <button id="btn-sidebar-new" class="btn btn-primary btn-sm sidebar-new-btn" type="button">
+              <svg class="icon-xs" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path d="M7 2.5v9M2.5 7h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+              <span>Tập bài mới</span>
+            </button>
+            <button id="btn-sidebar-market" class="btn btn-outline btn-sm sidebar-market-btn" type="button" title="Mở Kho bản nhạc" aria-label="Mở Kho bản nhạc">
+              <svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2" y="2" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+                <rect x="9" y="2" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+                <rect x="2" y="9" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+                <rect x="9" y="9" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="sidebar-search-wrap">
+            <svg class="icon-xs sidebar-search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="7.2" cy="7.2" r="4.5" stroke="currentColor" stroke-width="1.35" />
+              <path d="M10.6 10.6l2.8 2.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+            </svg>
+            <input id="sidebar-search-input" type="search" placeholder="Tìm bài hoặc đoạn chat..." aria-label="Tìm trong lịch sử" />
+          </div>
+
+          <div class="sidebar-section-head">
+            <span>Lịch sử gần đây</span>
+            <span id="sidebar-count-pill" class="sidebar-count tabular">0</span>
+          </div>
+
+          <div id="history-list" class="history-list">
+            <div class="history-empty">Chưa có phiên nào được lưu.</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Primary Stage (Center) -->
+      <main class="stage">
+        <!-- State 1: Upload / Empty View -->
+        <section id="upload-view" class="upload-view">
+          <div class="upload-card">
+            <div class="upload-card-header">
+              <h1>Tải bản nhạc lên Studio</h1>
+              <p>Hỗ trợ ảnh chụp trang nhạc, PDF hoặc file MusicXML có sẵn.</p>
+            </div>
+
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Chọn hoặc kéo thả file bản nhạc">
+              <input id="file-input" type="file" multiple accept=".pdf,.png,.jpg,.jpeg,.xml,.musicxml,.mxl" hidden />
+              <svg class="upload-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M12 15.5V5.5m0 0L8.2 9.3M12 5.5l3.8 3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M4.5 15.5v2a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+              <div class="dropzone-title">Kéo thả bản nhạc vào đây hoặc <span>chọn tệp</span></div>
+              <div class="dropzone-sub">PDF, PNG, JPG (nhiều trang) · XML, MusicXML, MXL</div>
+            </div>
+
+            <!-- Queued files list -->
+            <div id="queued-files-wrap" class="queued-files-wrap hidden">
+              <div class="queued-header">
+                <span id="queued-count" class="queued-count"></span>
+                <button id="btn-clear-queue" class="link-btn" type="button">Xóa tất cả</button>
+              </div>
+              <ul id="queued-files-list" class="queued-list"></ul>
+            </div>
+
+            <!-- Processing configuration -->
+            <div class="upload-options">
+              <div class="option-row">
+                <div class="option-label">
+                  <span>Model đọc bản nhạc</span>
+                </div>
+                <div id="omr-dropdown" class="model-dropdown">
+                  <button
+                    id="omr-trigger"
+                    type="button"
+                    class="model-trigger"
+                    aria-haspopup="listbox"
+                    aria-expanded="false"
+                  >
+                    <span class="model-trigger-main">
+                      <span class="model-dot"></span>
+                      <span id="omr-selected-label">HOMR · Pro</span>
+                      <span id="omr-selected-badge" class="model-badge model-badge-accent">New</span>
+                    </span>
+                    <svg class="icon-sm model-chevron" viewBox="0 0 16 16" fill="none">
+                      <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+
+                  <div id="omr-menu" class="model-menu hidden" role="listbox" aria-label="Chọn mô hình OMR">
+                    <button
+                      type="button"
+                      class="model-option active"
+                      role="option"
+                      aria-selected="true"
+                      data-engine="homr"
+                      data-label="HOMR · Pro"
+                      data-badge="New"
+                    >
+                      <div class="model-option-head">
+                        <span class="model-option-title">HOMR · Pro</span>
+                        <span class="model-badge model-badge-accent">New</span>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      class="model-option"
+                      role="option"
+                      aria-selected="false"
+                      data-engine="audiveris"
+                      data-label="Audiveris · Free"
+                      data-badge="Old"
+                    >
+                      <div class="model-option-head">
+                        <span class="model-option-title">Audiveris · Free</span>
+                        <span class="model-badge">Old</span>
+                      </div>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <label class="checkbox-row">
+                <input id="chk-fix-lh" type="checkbox" />
+                <span>Tự cân bằng 2 tay</span>
+              </label>
+            </div>
+
+            <div id="upload-error" class="alert alert-error hidden"></div>
+
+            <div class="upload-actions">
+              <button id="btn-process-score" class="btn btn-primary btn-block" type="button" disabled>
+                Phân tích &amp; Mở Piano Roll
+              </button>
+
+              <button id="btn-browse-market" class="btn btn-outline btn-block" type="button">
+                Khám phá Kho bản nhạc có sẵn →
+              </button>
+
+              <div id="upload-loading" class="loading-box hidden">
+                <div class="loading-row">
+                  <div class="spinner"></div>
+                  <span id="upload-loading-text">Đang xử lý bản nhạc...</span>
+                  <span id="upload-loading-step" class="loading-step tabular"></span>
+                  <button id="btn-cancel-process" class="btn btn-ghost btn-xs" type="button">Hủy</button>
+                </div>
+                <div class="loading-track">
+                  <div id="upload-progress-fill" class="loading-fill" style="width: 8%"></div>
+                </div>
+                <div class="loading-meta-row">
+                  <span id="upload-loading-eta" class="loading-eta tabular">About --s left</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- State 1.5: Song Library Market Window (E-Commerce Storefront) -->
+        <section id="market-view" class="market-view hidden" aria-label="Kho bản nhạc Piano">
+          <div class="market-header">
+            <div class="market-header-left">
+              <button id="btn-close-market" class="btn btn-ghost btn-sm" type="button">
+                <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M10 3.5L5.5 8 10 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span id="label-close-market">Quay lại</span>
+              </button>
+              <div class="market-title-wrap">
+                <h1 class="market-title">Kho Bản Nhạc Piano</h1>
+                <p class="market-subtitle">Bản nhạc chuẩn kèm tờ nhạc gốc — chọn bài và bấm <strong>Tập ngay</strong></p>
+              </div>
+            </div>
+
+            <div class="market-header-right">
+              <span id="market-sync-status" class="market-sync-status muted-note hidden"></span>
+              <button id="btn-sync-market" class="btn btn-outline btn-sm" type="button" title="Quét thư mục benchmark để cập nhật bài mới vào kho">
+                <svg id="icon-sync-market" class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M2.8 8a5.2 5.2 0 0 1 8.9-3.6L13.2 6M13.2 2.8V6h-3.2M13.2 8a5.2 5.2 0 0 1-8.9 3.6L2.8 10M2.8 13.2V10H6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>Cập nhật kho</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="market-filter-bar">
+            <div class="market-search-box">
+              <svg class="icon-sm market-search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.4" />
+                <path d="M10.7 10.7l2.9 2.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              </svg>
+              <input id="market-search-input" type="search" placeholder="Tìm tên bài, ca sĩ, giọng, kiểu đệm (vd: Vết mưa, Arpeggio, 6/8)..." />
+            </div>
+
+            <div id="market-genre-pills" class="market-pills" role="group" aria-label="Lọc thể loại">
+              <button type="button" class="market-pill active" data-genre="all">Tất cả</button>
+              <button type="button" class="market-pill" data-genre="V-Pop">V-Pop</button>
+              <button type="button" class="market-pill" data-genre="US-UK">US-UK</button>
+              <button type="button" class="market-pill" data-genre="OST">Nhạc phim / OST</button>
+              <button type="button" class="market-pill" data-genre="New Age">New Age</button>
+            </div>
+
+            <select id="market-level-select" class="select-sm" aria-label="Lọc theo cấp độ">
+              <option value="all">Mọi cấp độ</option>
+              <option value="Cơ bản">Cơ bản</option>
+              <option value="Trung bình">Trung bình</option>
+              <option value="Nâng cao">Nâng cao</option>
+            </select>
+          </div>
+
+          <div id="market-open-loading" class="loading-box market-open-loading hidden">
+            <div class="loading-row">
+              <div class="spinner"></div>
+              <span id="market-loading-text">Đang mở bản nhạc...</span>
+              <span id="market-loading-pct" class="loading-step tabular">10%</span>
+              <button id="btn-cancel-market-open" class="btn btn-ghost btn-xs" type="button">Hủy</button>
+            </div>
+            <div class="loading-track">
+              <div id="market-progress-fill" class="loading-fill" style="width: 10%"></div>
+            </div>
+            <div class="loading-meta-row">
+              <span id="market-loading-eta" class="loading-eta tabular">About 4s left</span>
+            </div>
+          </div>
+
+          <div id="market-error" class="alert alert-error alert-compact hidden"></div>
+
+          <div id="market-grid" class="market-grid"></div>
+        </section>
+
+        <!-- State 2: Active Studio View (only visible when state.session !== null) -->
+        <section id="studio-view" class="studio-view hidden">
+          <div id="studio-warnings" class="alert alert-warn alert-compact hidden"></div>
+
+          <!-- Compact Summary Metrics Strip -->
+          <div class="metrics-strip">
+            <div class="metric-cell">
+              <span class="metric-label">Độ khó</span>
+              <div class="metric-val-group">
+                <strong id="metric-difficulty" class="metric-value tabular">—</strong>
+                <span id="metric-level" class="badge">—</span>
+              </div>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Giọng (Key)</span>
+              <strong id="metric-key" class="metric-value">—</strong>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Nhịp</span>
+              <strong id="metric-time" class="metric-value tabular">—</strong>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Ô nhịp</span>
+              <strong id="metric-measures" class="metric-value tabular">—</strong>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">Tổng nốt</span>
+              <strong id="metric-notes" class="metric-value tabular">—</strong>
+            </div>
+          </div>
+
+          <!-- Piano Roll Studio Card -->
+          <div class="roll-card">
+            <div class="roll-toolbar">
+              <div class="roll-controls-left">
+                <button id="btn-roll-play" class="btn btn-primary btn-sm" type="button">
+                  <svg id="icon-play" class="icon-xs" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">
+                    <path d="M3.2 2.4l8.2 4.6-8.2 4.6V2.4Z" />
+                  </svg>
+                  <svg id="icon-pause" class="icon-xs hidden" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">
+                    <rect x="3" y="2.5" width="2.8" height="9" rx="0.6" />
+                    <rect x="8.2" y="2.5" width="2.8" height="9" rx="0.6" />
+                  </svg>
+                  <span id="label-roll-play">Play</span>
+                </button>
+
+                <button id="btn-roll-reset" class="btn btn-ghost btn-sm" type="button" title="Về đầu bài">
+                  <svg class="icon-xs" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                    <path d="M2.8 7a4.2 4.2 0 1 0 1.2-3M2.5 2.4v2.2h2.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span>Reset</span>
+                </button>
+
+                <span id="roll-readout" class="roll-readout tabular">M1 · 0.0b</span>
+              </div>
+
+              <input id="roll-scrubber" class="scrubber" type="range" min="-2" max="32" step="0.05" value="-2" aria-label="Vị trí bản nhạc" />
+
+              <div class="roll-controls-right">
+                <label class="bpm-control">
+                  <span>BPM</span>
+                  <input id="roll-bpm" class="tabular" type="number" min="20" max="300" step="5" value="100" />
+                </label>
+                <div class="volume-control" title="Âm lượng Piano">
+                  <button id="btn-roll-mute" class="btn-icon btn-icon-xs" type="button" title="Tắt / bật tiếng" aria-label="Tắt / bật tiếng">
+                    <svg id="icon-vol-on" class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M3 6.2h2.4L8.8 3.5v9L5.4 9.8H3V6.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                      <path d="M11 5.6a3.4 3.4 0 0 1 0 4.8M12.8 3.9a5.8 5.8 0 0 1 0 8.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                    </svg>
+                    <svg id="icon-vol-off" class="icon-xs hidden" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M3 6.2h2.4L8.8 3.5v9L5.4 9.8H3V6.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                      <path d="M11.2 6l3.2 4M14.4 6l-3.2 4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                  <input id="roll-volume" class="volume-slider" type="range" min="0" max="100" step="1" value="85" aria-label="Âm lượng Piano" />
+                </div>
+              </div>
+            </div>
+
+            <div class="roll-canvas-wrap">
+              <canvas id="roll-canvas"></canvas>
+              <canvas id="key-canvas"></canvas>
+            </div>
+          </div>
+
+          <!-- Practice & Pitch Verification Bar -->
+          <div class="practice-card">
+            <div class="practice-bar">
+              <div class="practice-title-group">
+                <span class="section-title">Kiểm tra note</span>
+                <select id="practice-measure-select" class="select-sm tabular" aria-label="Ô nhịp mục tiêu">
+                  <option value="auto">Tự dò đoạn (DTW)</option>
+                </select>
+
+                <!-- Hand Filter Dropdown (Gemini-style) -->
+                <div id="practice-hand-dropdown" class="model-dropdown hand-dropdown">
+                  <button
+                    id="practice-hand-trigger"
+                    class="model-trigger hand-trigger"
+                    type="button"
+                    aria-haspopup="listbox"
+                    aria-expanded="false"
+                    title="Chọn phần tay để chấm điểm"
+                  >
+                    <span class="model-trigger-main">
+                      <span class="model-dot"></span>
+                      <span id="practice-hand-label">Cả 2 tay</span>
+                    </span>
+                    <span class="model-trigger-meta">
+                      <span id="practice-hand-badge" class="model-badge model-badge-accent">Full</span>
+                      <svg class="icon-xs model-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M4.2 6.2 8 10l3.8-3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </span>
+                  </button>
+
+                  <div id="practice-hand-menu" class="model-menu hand-menu hidden" role="listbox" aria-label="Chọn tay kiểm tra">
+                    <button type="button" class="model-option active" data-hand="both" data-label="Cả 2 tay" data-badge="Full" role="option" aria-selected="true">
+                      <div class="model-option-head">
+                        <span class="model-option-title">Cả 2 tay (Chuẩn Sheet)</span>
+                        <span class="model-badge model-badge-accent">Full</span>
+                      </div>
+                      <span class="model-option-desc">Chấm chính xác từng nốt cả 2 tay</span>
+                    </button>
+
+                    <button type="button" class="model-option" data-hand="cover" data-label="Đệm tự do" data-badge="Cover" role="option" aria-selected="false">
+                      <div class="model-option-head">
+                        <span class="model-option-title">Cả 2 tay (Tự do)</span>
+                        <span class="model-badge model-badge-accent">Cover</span>
+                      </div>
+                      <span class="model-option-desc">Chuẩn giai điệu RH và hòa âm LH</span>
+                    </button>
+
+                    <button type="button" class="model-option" data-hand="rh" data-label="Tay phải (RH)" data-badge="RH" role="option" aria-selected="false">
+                      <div class="model-option-head">
+                        <span class="model-option-title">Tay phải</span>
+                        <span class="model-badge">RH</span>
+                      </div>
+                      <span class="model-option-desc">Chỉ chấm giai điệu RH</span>
+                    </button>
+
+                    <button type="button" class="model-option" data-hand="lh" data-label="Tay trái (LH)" data-badge="LH" role="option" aria-selected="false">
+                      <div class="model-option-head">
+                        <span class="model-option-title">Tay trái</span>
+                        <span class="model-badge">LH</span>
+                      </div>
+                      <span class="model-option-desc">Chỉ chấm giai điệu LH</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="practice-actions">
+                <div id="practice-loading" class="inline-status hidden">
+                  <div class="spinner spinner-sm"></div>
+                  <span>Đang tách nốt &amp; đối chiếu...</span>
+                </div>
+
+                <button id="btn-record-mic" class="btn btn-outline btn-sm" type="button">
+                  <span id="record-dot" class="record-dot"></span>
+                  <span id="record-label" class="tabular">Thu âm Mic</span>
+                </button>
+
+                <button id="btn-upload-practice" class="btn btn-ghost btn-sm" type="button">
+                  <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 10.5V3.5m0 0L5.5 6M8 3.5L10.5 6M2.8 11.5v1.2a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span>Tải file thu</span>
+                </button>
+                <input id="practice-file-input" type="file" accept=".wav,.mp3,.m4a,.mp4,.ogg,.flac,.webm" hidden />
+              </div>
+            </div>
+
+            <div class="practice-pedal-tip">
+              Mẹo tập: <strong>Không nên đạp pedal</strong> để có kết quả chuẩn hơn.
+            </div>
+
+            <div id="practice-error" class="alert alert-error alert-compact hidden"></div>
+
+            <!-- Practice evaluation result (Visual Piano Roll Overlay + Measure Map) -->
+            <div id="practice-result" class="practice-result hidden">
+              <div class="practice-result-head">
+                <div class="practice-summary">
+                  <span id="res-score-badge" class="score-grade-pill tabular">Đạt 0%</span>
+                  <button id="btn-jump-detected" class="measure-jump-btn tabular" type="button" title="Nhảy Piano Roll về đầu đoạn vừa đánh">
+                    <span id="res-measure-num">Ô nhịp 1</span> →
+                  </button>
+                  <span id="res-mode-tag" class="muted-note"></span>
+                </div>
+
+                <div class="practice-actions-bar">
+                  <div class="overlay-legend tabular" title="Màu hiển thị trực tiếp trên Piano Roll">
+                    <span class="ov-key ov-ok"><i></i>Đúng <strong id="res-correct-count">0</strong></span>
+                    <span class="ov-key ov-miss"><i></i>Thiếu <strong id="res-missing-count">0</strong></span>
+                    <span class="ov-key ov-extra"><i></i>Nhầm <strong id="res-extra-count">0</strong></span>
+                  </div>
+
+                  <button id="btn-play-practice-range" class="btn btn-outline btn-xs" type="button" title="Chạy mẫu đoạn vừa đánh trên Piano Roll">
+                    ▶ Mẫu đoạn này
+                  </button>
+                  <button id="btn-play-recorded-audio" class="btn btn-ghost btn-xs hidden" type="button" title="Nghe lại file thu âm của bạn">
+                    🔊 Nghe bản thu
+                  </button>
+                  <button id="btn-toggle-overlay" class="btn btn-ghost btn-xs" type="button" title="Ẩn / hiện màu chấm lỗi để xem lại bản nhạc gốc">
+                    Ẩn màu lỗi
+                  </button>
+                  <button id="btn-close-practice-res" class="btn-icon btn-icon-xs" type="button" title="Đóng kết quả &amp; về Piano Roll gốc">
+                    <svg class="icon-xs" viewBox="0 0 14 14" fill="none">
+                      <path d="M3.5 3.5l7 7M10.5 3.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="measure-map-row">
+                <span class="measure-map-label">Ô nhịp:</span>
+                <div id="res-measure-strip" class="measure-strip"></div>
+                <button id="btn-focus-selected-measure" class="link-btn hidden" type="button"></button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Resizable Right Drawer Panel -->
+      <aside id="side-panel" class="side-panel">
+        <div id="panel-resizer" class="panel-resizer" role="separator" aria-orientation="vertical" title="Kéo sang trái / phải để chỉnh độ rộng cửa sổ"></div>
+
+        <div class="side-panel-inner">
+          <div class="panel-drawer-head">
+            <span id="panel-drawer-title" class="panel-drawer-title">Gia sư AI</span>
+            <button id="btn-close-drawer" class="btn-icon btn-icon-xs" type="button" title="Thu gọn cửa sổ" aria-label="Thu gọn cửa sổ">
+              <svg class="icon-xs" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path d="M3.5 3.5l7 7M10.5 3.5l-7 7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+
+        <!-- Tab 0: Synchronized Sheet Music Viewer (Original Image + Engraved MusicXML) -->
+        <div id="tab-sheet" class="panel-body hidden">
+          <div id="sheet-empty-score" class="panel-empty">
+            <p>Tải bản nhạc lên để xem tờ nhạc chạy thanh dẫn đồng bộ trực tiếp với Piano Roll.</p>
+          </div>
+
+          <div id="sheet-active-wrap" class="sheet-wrap hidden">
+            <div class="sheet-toolbar">
+              <div class="sheet-mode-switch" role="group" aria-label="Chế độ hiển thị bản nhạc">
+                <button id="btn-sheet-mode-image" type="button" class="sheet-mode-btn active" title="Hiển thị đúng ảnh/PDF gốc bạn đã tải lên">
+                  Ảnh gốc
+                </button>
+                <button id="btn-sheet-mode-engraved" type="button" class="sheet-mode-btn" title="Vẽ lại khuông nhạc từ file MusicXML AI đọc được">
+                  Khuông nhạc số
+                </button>
+              </div>
+
+              <div class="sheet-controls-right">
+                <span id="sheet-measure-badge" class="sheet-measure-badge tabular">Ô 1</span>
+                <button id="btn-sheet-autoscroll" type="button" class="sheet-ctrl-chip active" title="Tự động cuộn tờ nhạc theo dòng đang phát">
+                  Tự cuộn
+                </button>
+                <div class="sheet-zoom-group" title="Thu phóng bản nhạc">
+                  <button id="btn-sheet-zoom-out" type="button" class="btn-icon btn-icon-xs" aria-label="Thu nhỏ">−</button>
+                  <span id="sheet-zoom-label" class="sheet-zoom-label tabular">100%</span>
+                  <button id="btn-sheet-zoom-in" type="button" class="btn-icon btn-icon-xs" aria-label="Phóng to">+</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="sheet-mode-note" class="sheet-mode-note">
+              Ảnh gốc giữ 100% tờ nhạc tải lên · nhấn vào ô nhịp bất kỳ để tua
+            </div>
+
+            <div id="sheet-viewport" class="sheet-viewport">
+              <div id="sheet-stage" class="sheet-stage"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 1: AI Tutor Chat -->
+        <div id="tab-chat" class="panel-body">
+          <div id="chat-empty-score" class="panel-empty hidden">
+            <p>Tải một bản nhạc lên để hỏi đáp về hòa thanh, cấu trúc hợp âm và thế ngón.</p>
+          </div>
+
+          <div id="chat-active-wrap" class="chat-wrap">
+            <div id="chat-rag-warning" class="alert alert-warn alert-compact hidden"></div>
+
+            <div id="chat-messages" class="chat-messages">
+              <div id="chat-suggestions" class="chat-suggestions">
+                <span class="suggestions-label">Gợi ý câu hỏi</span>
+                <button type="button" class="suggestion-chip" data-prompt="Tôi thích đánh bài Vết mưa, tìm cho tôi các bài trong kho có kiểu đánh giống vậy và gợi ý thêm vài bài cùng gu.">🎵 Tìm bài cùng kiểu đánh Vết Mưa</button>
+                <button type="button" class="suggestion-chip" data-prompt="Tôi mới tập Piano, gợi ý 3 bài dễ tập và giai điệu hay có sẵn trong kho để bắt đầu.">✨ Gợi ý bài dễ cho người mới</button>
+                <button type="button" class="suggestion-chip" data-prompt="Phân tích giọng, nhịp và cấu trúc hợp âm chính của bài đang mở.">Cấu trúc hợp âm &amp; giọng</button>
+                <button type="button" class="suggestion-chip" data-prompt="Ô nhịp nào khó nhất trong bài và nên đặt thế ngón hai tay như thế nào?">Gợi ý thế ngón đoạn khó</button>
+              </div>
+            </div>
+
+            <form id="chat-form" class="chat-form">
+              <textarea id="chat-input" rows="1" placeholder="Hỏi bài đang tập hoặc nhờ gợi ý bài hợp gu..."></textarea>
+              <div class="chat-form-footer">
+                <button id="btn-clear-chat" class="link-btn" type="button">Xóa hội thoại</button>
+                <button id="btn-send-chat" class="btn btn-primary btn-xs" type="submit">Gửi</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- Tab 2: Score Analysis & Practice Plan -->
+        <div id="tab-analysis" class="panel-body panel-scroll hidden">
+          <div id="analysis-empty-score" class="panel-empty">
+            <p>Chỉ số độ khó, các ô nhịp phức tạp và lịch luyện tập sẽ hiển thị sau khi tải bản nhạc.</p>
+          </div>
+
+          <div id="analysis-active-wrap" class="analysis-wrap hidden">
+            <div class="analysis-block">
+              <h3 class="block-title">Chi tiết độ khó (1–10)</h3>
+              <div id="breakdown-list" class="breakdown-list"></div>
+            </div>
+
+            <div class="analysis-block">
+              <div class="block-head">
+                <h3 class="block-title">Ô nhịp khó nhất</h3>
+                <span class="muted-note">Nhấn để tua Piano Roll</span>
+              </div>
+              <ul id="hardest-list" class="hardest-list"></ul>
+            </div>
+
+            <div class="analysis-block">
+              <h3 class="block-title">Lộ trình luyện tập</h3>
+              <div id="practice-plan-content" class="plan-prose"></div>
+            </div>
+          </div>
+        </div>
+        </div>
+      </aside>
+
+      <!-- Far-Right Vertical Icon Toolbar Rail -->
+      <nav id="side-rail" class="side-rail" role="tablist" aria-orientation="vertical" aria-label="Thanh công cụ bên phải">
+        <div id="rail-active-pill" class="rail-active-pill" aria-hidden="true"></div>
+
+        <button
+          type="button"
+          class="panel-tab rail-btn"
+          data-tab="sheet"
+          data-title="Bản nhạc"
+          data-tooltip="Bản nhạc"
+          role="tab"
+          aria-selected="false"
+          aria-label="Bản nhạc"
+        >
+          <svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 18V5l12-2v13" />
+            <circle cx="6" cy="18" r="3" />
+            <circle cx="18" cy="16" r="3" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="panel-tab rail-btn active"
+          data-tab="chat"
+          data-title="Gia sư AI"
+          data-tooltip="Gia sư AI"
+          role="tab"
+          aria-selected="true"
+          aria-label="Gia sư AI"
+        >
+          <svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
+            <path d="M20 3v4" />
+            <path d="M22 5h-4" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="panel-tab rail-btn"
+          data-tab="analysis"
+          data-title="Phân tích &amp; Lịch tập"
+          data-tooltip="Phân tích &amp; Lịch tập"
+          role="tab"
+          aria-selected="false"
+          aria-label="Phân tích &amp; Lịch tập"
+        >
+          <svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 3v16a2 2 0 0 0 2 2h16" />
+            <path d="M8 16v-4" />
+            <path d="M13 16V9" />
+            <path d="M18 16V6" />
+          </svg>
+        </button>
+      </nav>
+    </div>
+  </div>
+
+  <!-- Pipeline Models Registry Modal -->
+  <div id="models-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="models-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="models-modal-title">Pipeline Models &amp; Engines</h2>
+          <p class="muted-note">Cấu hình tập trung tại <code>src/config.py</code> &amp; <code>docs/models.md</code></p>
+        </div>
+        <button id="btn-close-models" class="btn-icon" type="button" aria-label="Đóng">
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <table class="models-table">
+          <thead>
+            <tr>
+              <th>Giai đoạn</th>
+              <th>Model / Engine</th>
+              <th>Runtime / Tham số</th>
+              <th>Module</th>
+            </tr>
+          </thead>
+          <tbody id="models-table-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/js/app.js?v=20261202d"></script>
+</body>
+
+</html>
