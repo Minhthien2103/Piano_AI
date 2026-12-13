@@ -4,6 +4,8 @@
 
 Pianora is a **local-first, acoustic-only** full-stack piano learning studio that converts sheet music into playable scores, displays synchronized sheet music alongside a 88-key Piano Roll, teaches music theory via local RAG, and grades acoustic microphone recordings without requiring MIDI hardware or paid cloud LLM APIs.
 
+![Pianora Web Workspace Preview](docs/assets/pianora_preview.png)
+
 ---
 
 ## Features
@@ -34,6 +36,14 @@ Upload sheet music as **Images**, **PDF**, or **MusicXML / MXL** (`.xml`, `.musi
 - Record directly via browser microphone (`MediaRecorder`) or upload audio/video clips (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`, `.webm`).
 - Detects polyphonic played pitches with **Spotify `basic-pitch`** ONNX ([`src/audio/pitch_tracker.py`](src/audio/pitch_tracker.py)) with sustained note cleanup and harmonic overtone filtering, then aligns to the score via iterative **`librosa.sequence.dtw`** ([`src/audio/score_follower.py`](src/audio/score_follower.py)) or evaluates a target measure.
 - Supports 4 practice modes: **Cả 2 tay (Strict)**, **Đệm tự do (Cover)** *(strict RH melody + harmonic LH chord pitch-class evaluation)*, **Tay phải (RH)**, and **Tay trái (LH)**, grading strictly by integer MIDI note numbers and highlighting **Correct**, **Missing**, and **Extra** keys directly on the Piano Roll.
+
+---
+
+## Demo
+
+*End-to-end walkthrough (fast-forwarded): uploading sheet music / opening a piece from the Song Library, running OMR & score parsing, and playing the synchronized 88-key Piano Roll.*
+
+![Pianora End-to-End Walkthrough Demo](docs/assets/pianora_demo.gif)
 
 ---
 
@@ -134,7 +144,7 @@ Piano_AI/
 │   ├── rag/          # E5 Qdrant vector store & Ollama streaming chatbot
 │   ├── ui/           # Minimalist HTML/CSS/JS studio, HiDPI Piano Roll & synced Sheet Music view
 │   └── config.py     # Centralized model names, paths, and thresholds
-├── docs/             # Architecture map (docs/README.md), models.md, runbook.md, plans & ADRs
+├── docs/             # Architecture map (docs/README.md), models.md, runbook.md, plans, ADRs & assets/
 ├── tests/            # Unit & integration test suites
 ├── Piano_AI.bat      # Portable Windows Uvicorn launcher
 ├── setup_homr.bat    # Isolated CUDA environment installer for HOMR
