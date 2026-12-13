@@ -41,7 +41,7 @@ Upload sheet music as **Images**, **PDF**, or **MusicXML / MXL** (`.xml`, `.musi
 
 ## Demo
 
-*End-to-end walkthrough (fast-forwarded): uploading sheet music / opening a piece from the Song Library, running OMR & score parsing, and playing the synchronized 88-key Piano Roll.*
+*End-to-end walkthrough (fast-forwarded): uploading sheet music, running OMR & score parsing, and playing the synchronized 88-key Piano Roll.*
 
 ![Pianora End-to-End Walkthrough Demo](docs/assets/pianora_demo.gif)
 
