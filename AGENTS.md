@@ -40,3 +40,6 @@ and behavior-level proof; do not create parallel control-plane state.
   - Feed clean RGB images to Oemer (no binarization/contrast hacking); image enhancement applies only to the Audiveris path.
   - Compare pitches between `music21` scores and `basic-pitch` audio detections using integer MIDI note numbers (`midi`), not note-name strings (`music21` uses `-` for flats while `librosa.midi_to_note` outputs sharps with Unicode `♯` by default).
   - Use iterative `librosa.sequence.dtw` in `src/audio/score_follower.py` rather than `fastdtw` (which hits `RecursionError` on longer sequences).
+- **Spec-Driven Workflow (GitHub Spec Kit):**
+  - Spec Kit is initialized under `.specify/` with Antigravity skills in `.agents/skills/speckit-*` (`--script py`). Its constitution (`.specify/memory/constitution.md`) links back here and to `docs/decisions/` as the single source of truth.
+  - Use Spec Kit (`/speckit-specify` → `/speckit-clarify` → `/speckit-plan` → `/speckit-tasks` → `/speckit-implement`) for new features or major contract changes, keeping `specs/<feature>/tasks.md` as the sole tracker (do not duplicate into `docs/plans/active/`). Small bugfixes/tweaks stay as Harness *Bounded Changes*.
